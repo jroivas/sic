@@ -178,43 +178,38 @@ structs that release themselves (`del`/scope exit) across the module boundary.
 ### Byte buffers
 
 A `std::buffer::Buffer` has `capacity` bytes of storage, of which the first
-`size` are its contents; `size <= capacity` always holds.
-
-| Call | Effect |
-|---|---|
-| `Create(capacity)` | a new empty buffer (`NULL` if out of memory) |
-| `SetCapacity(b, capacity)` | reallocate the storage, keeping the contents; `false` if `capacity < size` |
-| `SetSize(b, size)` | set how many bytes are contents; `false` if `size > capacity` |
-| `Value(b)` | the contents as a `string` view (valid while `b` lives) |
-| `Data(b)` | the raw bytes |
-
-Because of the invariant, growing is capacity first, then size; shrinking is
-size first, then capacity. A failing call leaves the buffer unchanged:
-
-```sic
-std::buffer::Buffer *b = std::buffer::Create(16);
-std::buffer::SetCapacity(b, 8192);     // 1. grow the storage
-std::buffer::SetSize(b, 6000);         //    then the contents
-std::buffer::SetSize(b, 100);          // 2. shrink the contents
-std::buffer::SetCapacity(b, 100);      //    then the storage
-std::buffer::SetCapacity(b, 50);       // false: below the size
-```
-
-Or let a buffer grow by itself. Its methods double the storage as needed, and a
-local `Buffer` (no `Create`) starts empty:
+`size` are its contents; `size <= capacity` always holds. `Create(capacity)`
+makes one on the heap (`NULL` if out of memory); a local `Buffer` starts empty.
+The methods that allocate return `false` when out of memory, leaving the buffer
+as it was.
 
 | Method | Effect |
 |---|---|
+| `b.set_capacity(capacity)` | reallocate the storage, keeping the contents; `false` if `capacity < size` |
+| `b.set_size(size)` | set how many bytes are contents; `false` if `size > capacity` |
+| `b.reserve(n)` | make room for `n` more bytes, doubling the storage |
 | `b.push(c)` | add the byte `c` |
 | `b.append(p, n)` | add the `n` bytes at `p` |
 | `b.append_string(s)` | add the bytes of `s` |
-| `b.reserve(n)` | make room for `n` more bytes |
-| `b.view()` | the contents as a `string` view, like `Value` |
+| `b.view()` | the contents as a `string` view (valid while `b` lives and is not changed) |
 | `b.clear()` | empty the contents, keeping the storage |
 | `b.take()` | hand the storage over (the caller `del`s it), leaving the buffer empty |
+| `b.data` | the raw bytes |
 
-The ones that allocate return `false` when out of memory, leaving the buffer as
-it was.
+Because of the invariant, growing by hand is capacity first, then size;
+shrinking is size first, then capacity. A failing call leaves the buffer
+unchanged:
+
+```sic
+std::buffer::Buffer *b = std::buffer::Create(16);
+b->set_capacity(8192);     // 1. grow the storage
+b->set_size(6000);         //    then the contents
+b->set_size(100);          // 2. shrink the contents
+b->set_capacity(100);      //    then the storage
+b->set_capacity(50);       // false: below the size
+```
+
+Or let it grow by itself:
 
 ```sic
 std::buffer::Buffer out;
@@ -222,6 +217,10 @@ out.append_string("id=");
 out.push('7');
 std::Println("{}", out.view());        // id=7
 ```
+
+The functions `SetCapacity(b, n)`, `SetSize(b, n)`, `Value(b)` and `Data(b)` are
+the older spelling of `set_capacity`, `set_size`, `view` and `data`, kept for
+existing code; given a `NULL` buffer they return `false`, `""` or `NULL`.
 
 ## Threads
 

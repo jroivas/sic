@@ -1,6 +1,7 @@
-// std::buffer::Buffer growing by its methods: a local buffer and a created one,
-// push/append/append_string, view, clear, take; SetCapacity still zeroes the new
-// storage. Returns the number of the first check that fails, 0 when all pass.
+// std::buffer::Buffer and its methods: a local buffer and a created one,
+// push/append/append_string, view, clear, take, set_capacity (zeroing the new
+// storage) and set_size; and the older functions, NULL included. Returns the
+// number of the first check that fails, 0 when all pass.
 import std;
 
 int main()
@@ -29,10 +30,19 @@ int main()
     if (!b.push('z') || b.view() != "z") return 9;
 
     auto c = std::buffer::Create(4) else return 10;
-    if (!c->append_string("hello, buffer") || std::buffer::Value(c) != "hello, buffer") return 11;
-    if (!std::buffer::SetCapacity(c, 100) || c->capacity != 100) return 12;
-    if (!std::buffer::SetSize(c, 100) || c->data[50] != 0) return 13;
+    if (!c->append_string("hello, buffer") || c->view() != "hello, buffer") return 11;
+    if (!c->set_capacity(100) || c->capacity != 100) return 12;
+    if (!c->set_size(100) || c->data[50] != 0) return 13;
     if (!c->reserve(1000) || c->capacity < 1100) return 14;
+    if (c->set_capacity(50) || c->set_size(5000) || c->size != 100) return 15;
+
+    // The older functions: the same, and NULL is refused.
+    if (!std::buffer::SetSize(c, 13) || std::buffer::Value(c) != "hello, buffer") return 16;
+    if (!std::buffer::SetCapacity(c, 13) || c->capacity != 13 || std::buffer::Data(c) != c->data)
+        return 17;
+    std::buffer::Buffer *none = NULL;
+    if (std::buffer::SetCapacity(none, 8) || std::buffer::SetSize(none, 0)) return 18;
+    if (std::buffer::Value(none) != "" || std::buffer::Data(none) != NULL) return 19;
     del c;
     return 0;
 }

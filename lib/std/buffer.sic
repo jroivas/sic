@@ -5,12 +5,15 @@ module std;
 //
 // Resizing keeps that invariant, so growing is capacity first, then size; and
 // shrinking is size first, then capacity:
-//   std::buffer::SetCapacity(b, 8192);   std::buffer::SetSize(b, 6000);
-//   std::buffer::SetSize(b, 100);        std::buffer::SetCapacity(b, 100);
+//   b.set_capacity(8192);   b.set_size(6000);
+//   b.set_size(100);        b.set_capacity(100);
 //
 // Or let it grow: a `Buffer` (a local one too, `std::buffer::Buffer b;`) adds
 // bytes with b.push(c), b.append(p, n) and b.append_string(s), doubling its
 // storage as needed.
+//
+// The functions SetCapacity, SetSize, Value and Data are the methods' older
+// spelling, kept: they also take a NULL buffer (and fail, or give "" / NULL).
 
 namespace buffer
 {
@@ -23,6 +26,37 @@ namespace buffer
             del data;
         }
 
+        // Change the storage to `capacity` bytes, keeping the contents. Fails
+        // (false, buffer unchanged) for a capacity below the size, or when the
+        // new storage cannot be allocated. New storage past `size` is zeroed.
+        bool set_capacity(Buffer *self, u64 capacity)
+        {
+            if (capacity < self->size)
+                return false;
+            if (capacity == self->capacity)
+                return true;
+            u8 *data = new u8(capacity > 0 ? capacity : 1) else return false;
+            for (u64 i = 0; i < self->size; i++)
+                data[i] = self->data[i];
+            for (u64 i = self->size; i < capacity; i++)
+                data[i] = 0;
+            del self->data;
+            self->data = data;
+            self->capacity = capacity;
+            return true;
+        }
+
+        // Set how many bytes of the storage are contents (e.g. after writing into
+        // `data` directly). Fails (false, buffer unchanged) for a size above the
+        // capacity. Growing exposes the bytes already in storage.
+        bool set_size(Buffer *self, u64 size)
+        {
+            if (size > self->capacity)
+                return false;
+            self->size = size;
+            return true;
+        }
+
         // Room for `more` bytes past the contents: the storage doubles until they
         // fit. False (buffer unchanged) when it cannot be allocated.
         bool reserve(Buffer *self, u64 more)
@@ -32,13 +66,7 @@ namespace buffer
             u64 cap = self->capacity < 64 ? 64 : self->capacity;
             while (cap < self->size + more)
                 cap *= 2;
-            u8 *data = new u8(cap) else return false;
-            for (u64 i = 0; i < self->size; i++)
-                data[i] = self->data[i];
-            del self->data;
-            self->data = data;
-            self->capacity = cap;
-            return true;
+            return self->set_capacity(cap);
         }
 
         // Add byte `c` to the contents. False when out of memory.
@@ -73,8 +101,10 @@ namespace buffer
             return true;
         }
 
-        // The contents as a `string` view, like Value: valid while the buffer
-        // lives and is not changed.
+        // The contents as a `string`: a non-owning VIEW over `data` with the
+        // buffer's own length, built without a copy or NUL-termination (so binary
+        // data and non-terminated reads are exact). It borrows the buffer: valid
+        // while the buffer lives and is not changed; `.dup` it to keep it longer.
         string view(Buffer *self)
         {
             return string.create(self->data, self->size);
@@ -98,6 +128,7 @@ namespace buffer
         }
     };
 
+    // A new empty buffer with `size` bytes of storage (NULL if out of memory).
     Buffer *Create(u64 size)
     {
         Buffer *buf = new Buffer() else return NULL;
@@ -113,52 +144,31 @@ namespace buffer
         return buf;
     }
 
-    // Change the storage to `capacity` bytes, keeping the contents. Fails (false,
-    // buffer unchanged) for a NULL buffer, a capacity below the current size, or
-    // when the new storage cannot be allocated. New storage past `size` is zeroed.
+    // b->set_capacity(capacity); false for a NULL buffer.
     bool SetCapacity(Buffer *b, u64 capacity)
     {
-        if (b == NULL || capacity < b->size)
+        if (b == NULL)
             return false;
-        if (capacity == b->capacity)
-            return true;
-        u8 *data = new u8(capacity > 0 ? capacity : 1);
-        if (!data)
-            return false;
-        for (u64 i = 0; i < b->size; i++)
-            data[i] = b->data[i];
-        for (u64 i = b->size; i < capacity; i++)
-            data[i] = 0;
-        del b->data;
-        b->data = data;
-        b->capacity = capacity;
-        return true;
+        return b->set_capacity(capacity);
     }
 
-    // Set how many bytes of the storage are contents (e.g. after writing into
-    // `b->data` directly). Fails (false, buffer unchanged) for a NULL buffer or a
-    // size above the capacity. Growing exposes the bytes already in storage.
+    // b->set_size(size); false for a NULL buffer.
     bool SetSize(Buffer *b, u64 size)
     {
-        if (b == NULL || size > b->capacity)
+        if (b == NULL)
             return false;
-        b->size = size;
-        return true;
+        return b->set_size(size);
     }
 
-    // The buffer's bytes as a `string` — a non-owning VIEW over `b->data` with the
-    // buffer's own length, built without a copy or NUL-termination (so binary data
-    // and non-terminated reads are exact). The view borrows the buffer: it is valid
-    // only while `b` lives; `.dup` it (or copy into an owned `string`) to outlive a
-    // `del b`.
+    // b->view(); "" for a NULL buffer.
     string Value(Buffer *b)
     {
         if (b == NULL)
             return "";
-        return string.create(b->data, b->size);
+        return b->view();
     }
 
-    // The raw byte pointer, for callers that need it directly.
+    // b->data, the raw bytes; NULL for a NULL buffer.
     const u8 *Data(Buffer *b)
     {
         if (b == NULL)
