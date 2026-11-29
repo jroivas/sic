@@ -283,8 +283,13 @@ from its own location.
 Each gap is fixed in siccomp/ on main and cherry-picked to release/0.3.x
 when it blocks a part. Some will show up soon:
 
-- `list<Struct>` reads box a copy: tolerable at boundaries, too slow for
-  compiler tables. The fix is in-place element access.
+- Every `list<T>` is stored like `list<any>`: a type word, a value slot and an
+  owned flag per element, and a runtime call per `add` or read. A `list<u8>`
+  takes 20 bytes a byte and adds 7x slower than a byte buffer; `list<Struct>`
+  reads box a copy. To design, then fix in 0.3.x: `list<T>` of scalars (then of
+  strings and structs) as one typed contiguous array, with `add` and indexing
+  inlined. Until then, byte buffers are `std::buffer::Buffer`, which grows by
+  its methods (`push`, `append`, `take`).
 - `dict` holds only int/string keys and word values. Compiler symbol tables
   need struct values.
 - The IR and AST want payload enums inside lists and recursive trees, which
