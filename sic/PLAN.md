@@ -32,6 +32,15 @@ agreement with the Rust output.
   A SIC part becomes the default once the tests pass with it. The Rust version
   is then no longer called in franken, but it stays in siccomp/ as part of the
   bootstrap.
+- **Franken stays.** The franken compiler is not retired when the driver is
+  SIC, nor at 0.4.0. Through 0.4.x it is the tool that:
+  - compares any SIC part with its Rust counterpart (`SIC_PARTS=none` is the
+    reference, always there, since siccomp/ stays);
+  - narrows a regression down to one part, by switching parts one at a time;
+  - tries a new or rewritten part before the SIC driver depends on it.
+
+  `sic/build.sh` builds it beside the SIC compiler, and `sic/check.sh` checks
+  it.
 - **Diffs are a tool, not the goal.** Each part gets a dump that diffs SIC
   against Rust (tokens, IR, LLVM IR). Where the SIC part differs on purpose
   (better code, better diagnostics, a different representation),
@@ -109,8 +118,8 @@ compiler run in SIC. It is an environment variable rather than a flag so that it
 reaches every compile inside a build system (QEMU's meson, the kernel's make,
 SQLite) without touching CFLAGS.
 
-- **Who reads it:** only `sic/franken`. The siccomp/ compiler ignores it, and
-  it goes away with franken when the driver is SIC (step 6).
+- **Who reads it:** only `sic/franken`. The siccomp/ compiler and the SIC
+  compiler ignore it.
 - **Names:** the stage names are `lexer`, `parser`, `lower`, `opt` (every
   pass), `opt.<pass>` (one pass, e.g. `opt.licm`) and `llvm`. `ir` is not a
   stage: it is the format the stages exchange.
@@ -175,8 +184,10 @@ keeps enabling it in 0.4.x a small step:
    expressions, calls, builtins, asm, SIMD... Lowering is the bulk (38k
    lines). Since the IR already exists in SIC, the SIC lowering emits it
    directly.
-6. **Driver.** wild comes in as a Rust crate module. `sic/franken` goes away;
-   `sic/build.sh` produces the sic binary from SIC.
+6. **Driver.** wild comes in as a Rust crate module, and `sic/build.sh`
+   produces the sic binary from SIC: `sic/target/<profile>/sic`. Franken stays
+   and is renamed to `sic/target/<profile>/franken`, so the two can sit side by
+   side.
 7. **Self-host check:** stage 0 (siccomp/) builds stage 1 (sicsic); stage 1
    builds stage 2; stage 2 builds stage 3; stage 2 and 3 must be
    byte-identical.
@@ -285,7 +296,9 @@ when it blocks a part. Some will show up soon:
 
 - **Build:** the 0.4.0 `sic` is built from `sic/` by the siccomp/ compiler.
   siccomp/ is the same as the latest 0.3.x.
-- **Rust:** `sic/` uses Rust only through wild, plus Cranelift if it made it.
+- **Rust:** the SIC compiler uses Rust only through wild, plus Cranelift if it
+  made it. Franken, a Rust crate by design, still builds and passes
+  `sic/check.sh`.
 - **Back ends:** LLVM is the back end.
 - **Tests:** the self-host check (step 7) is byte-identical, and check.sh,
   SQLite, QEMU and the kernel pass as they do today. Cranelift-only tests are
