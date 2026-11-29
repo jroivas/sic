@@ -105,28 +105,11 @@ static void PutHex(std::buffer::Buffer *b, u32 v)
 
 // ── Characters ──────────────────────────────────────────────────────────────
 
-static bool IsDigit(u8 c) { return c >= '0' && c <= '9'; }
-static bool IsAlpha(u8 c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
-static bool IsAlnum(u8 c) { return IsAlpha(c) || IsDigit(c); }
-static bool IsHex(u8 c) { return IsDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
-static u32 HexValue(u8 c) { return IsDigit(c) ? c - '0' : (c | 32) - 'a' + 10; }
-
 // Rust's `char::is_ascii_whitespace`, what the lexer skips: no `\v`.
 static bool IsSkipSpace(u8 c)
 {
     return c == ' ' || c == '\t' || c == '\n' || c == '\x0C' || c == '\r';
 }
-
-// Unicode's White_Space, what `trim` takes off a directive's words.
-static bool IsUnicodeSpace(u32 c)
-{
-    if (c < 0x80) return c == ' ' || (c >= 9 && c <= 13);
-    return c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028
-        || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
-}
-
-// A code point a Rust `char` can hold.
-static bool IsChar(u32 c) { return c <= 0x10FFFF && (c < 0xD800 || c > 0xDFFF); }
 
 // The code points C11 allows in identifiers (Annex D.1); `start` leaves out
 // those that may not begin one (D.2, combining marks). ASCII is decided by the
@@ -331,7 +314,7 @@ static usize TrimStart(Lexer *x, usize i, usize end)
 {
     while (i < end) {
         u32 c = CodeAt(x, i);
-        if (!IsUnicodeSpace(c)) break;
+        if (!std::IsWhiteSpace((i32)c)) break;
         i += SeqLen(x->s[i]);
     }
     return i;
@@ -343,7 +326,7 @@ static usize TrimEnd(Lexer *x, usize i, usize end)
     while (end > i) {
         usize k = end - 1;
         while (k > i && (x->s[k] & 0xC0) == 0x80) k--;
-        if (!IsUnicodeSpace(CodeAt(x, k))) break;
+        if (!std::IsWhiteSpace((i32)CodeAt(x, k))) break;
         end = k;
     }
     return end;
@@ -371,7 +354,7 @@ static i32 PackNumber(Lexer *x, usize i, usize end)
     if (i == end) return -1;
     u32 v = 0;
     for (usize k = i; k < end; k++) {
-        if (!IsDigit(x->s[k])) return -1;
+        if (!std::IsDigit(x->s[k])) return -1;
         v = v * 10 + (x->s[k] - '0');
         if (v > 255) return -1;
     }
@@ -461,7 +444,7 @@ static bool HasFlag3(Lexer *x, usize i, usize end)
         i = TrimStart(x, i, end);
         if (i >= end) return false;
         usize j = i;
-        while (j < end && !IsUnicodeSpace(CodeAt(x, j))) j += SeqLen(x->s[j]);
+        while (j < end && !std::IsWhiteSpace((i32)CodeAt(x, j))) j += SeqLen(x->s[j]);
         if (j - i == 1 && x->s[i] == '3') return true;
         i = j;
     }
@@ -480,10 +463,10 @@ static void LineMarker(Lexer *x)
     Advance(x);
     while (x->pos < x->n && x->s[x->pos] == ' ') Advance(x);
     u32 target = x->line;
-    if (x->pos < x->n && IsDigit(x->s[x->pos])) {
+    if (x->pos < x->n && std::IsDigit(x->s[x->pos])) {
         u64 v = 0;
         bool ok = true;
-        while (x->pos < x->n && IsDigit(x->s[x->pos])) {
+        while (x->pos < x->n && std::IsDigit(x->s[x->pos])) {
             u32 c = Advance(x);
             v = v * 10 + (c - '0');
             if (v > 0xFFFFFFFF) {
@@ -654,7 +637,7 @@ static Kind ScanIdent(Lexer *x, usize start)
     while (x->pos < x->n) {
         // A run of ASCII on at once; a character past it one at a time.
         usize i = x->pos;
-        while (i < x->n && (IsAlnum(x->s[i]) || x->s[i] == '_')) i++;
+        while (i < x->n && (std::IsAlnum(x->s[i]) || x->s[i] == '_')) i++;
         u32 k = (u32)(i - x->pos);
         x->pos = i;
         x->cpos += k;
@@ -693,7 +676,7 @@ static Kind ScanIdent(Lexer *x, usize start)
         // name; `Fn`/`weak` only before `<`. Elsewhere they are names.
         if (w == "list" || w == "set") {
             u8 c = NextNonBlank(x);
-            if (!(c == '<' || c == '*' || IsAlpha(c) || c == '_')) return Kind::Ident;
+            if (!(c == '<' || c == '*' || std::IsAlpha(c) || c == '_')) return Kind::Ident;
         } else if (w == "Fn" || w == "weak") {
             if (NextNonBlank(x) != '<') return Kind::Ident;
         }
@@ -711,35 +694,35 @@ static Kind ScanNumber(Lexer *x)
     if (c == '0' && (c2 == 'x' || c2 == 'X')) {
         Advance(x);
         Advance(x);
-        while (x->pos < x->n && IsHex(x->s[x->pos])) Advance(x);
+        while (x->pos < x->n && std::IsHexDigit(x->s[x->pos])) Advance(x);
         // A hex float: `.hexdigits` and a binary exponent (`0x1p64`, `0x1.8p-3`).
         if (ByteAt(x, x->pos) == '.' && x->pos < x->n) {
             is_float = true;
             Advance(x);
-            while (x->pos < x->n && IsHex(x->s[x->pos])) Advance(x);
+            while (x->pos < x->n && std::IsHexDigit(x->s[x->pos])) Advance(x);
         }
         if (x->pos < x->n && (x->s[x->pos] == 'p' || x->s[x->pos] == 'P')) {
             is_float = true;
             Advance(x);
             if (x->pos < x->n && (x->s[x->pos] == '+' || x->s[x->pos] == '-')) Advance(x);
-            while (x->pos < x->n && IsDigit(x->s[x->pos])) Advance(x);
+            while (x->pos < x->n && std::IsDigit(x->s[x->pos])) Advance(x);
         }
     } else if (c == '0' && (c2 == 'b' || c2 == 'B')) {
         Advance(x);
         Advance(x);
         while (x->pos < x->n && (x->s[x->pos] == '0' || x->s[x->pos] == '1')) Advance(x);
     } else {
-        while (x->pos < x->n && IsDigit(x->s[x->pos])) Advance(x);
+        while (x->pos < x->n && std::IsDigit(x->s[x->pos])) Advance(x);
         if (x->pos < x->n && x->s[x->pos] == '.') {
             is_float = true;
             Advance(x);
-            while (x->pos < x->n && IsDigit(x->s[x->pos])) Advance(x);
+            while (x->pos < x->n && std::IsDigit(x->s[x->pos])) Advance(x);
         }
         if (x->pos < x->n && (x->s[x->pos] == 'e' || x->s[x->pos] == 'E')) {
             is_float = true;
             Advance(x);
             if (x->pos < x->n && (x->s[x->pos] == '+' || x->s[x->pos] == '-')) Advance(x);
-            while (x->pos < x->n && IsDigit(x->s[x->pos])) Advance(x);
+            while (x->pos < x->n && std::IsDigit(x->s[x->pos])) Advance(x);
         }
     }
     // Suffixes: u, l, f and their mixes; `f`/`F` may carry a C23 `_FloatN` width
@@ -752,7 +735,7 @@ static Kind ScanNumber(Lexer *x)
         if (!suffix) {
             if (imaginary || !imag) break;
             u8 nx = ByteAt(x, x->pos + 1);
-            bool more = IsAlnum(nx)
+            bool more = std::IsAlnum(nx)
                 && !(nx == 'f' || nx == 'F' || nx == 'l' || nx == 'L' || nx == 'u' || nx == 'U');
             if (more) break;
             imaginary = true;
@@ -760,7 +743,7 @@ static Kind ScanNumber(Lexer *x)
         Advance(x);
         if (s == 'f' || s == 'F') {
             is_float = true;
-            while (x->pos < x->n && IsDigit(x->s[x->pos])) Advance(x);
+            while (x->pos < x->n && std::IsDigit(x->s[x->pos])) Advance(x);
         }
     }
     return is_float ? Kind::FloatLit : Kind::IntLit;
@@ -786,16 +769,16 @@ static u32 Escape(Lexer *x)
     if (c == 'u' || c == 'U') {
         u32 v = 0;
         i32 digits = c == 'u' ? 4 : 8;
-        for (i32 k = 0; k < digits && x->pos < x->n && IsHex(x->s[x->pos]); k++) {
-            v = v * 16 + HexValue(x->s[x->pos]);
+        for (i32 k = 0; k < digits && x->pos < x->n && std::IsHexDigit(x->s[x->pos]); k++) {
+            v = v * 16 + (u32)std::HexDigitValue(x->s[x->pos]);
             Advance(x);
         }
         return v;
     }
     if (c == 'x' || c == 'X') {
         u32 v = 0;
-        while (x->pos < x->n && IsHex(x->s[x->pos])) {
-            v = v * 16 + HexValue(x->s[x->pos]);
+        while (x->pos < x->n && std::IsHexDigit(x->s[x->pos])) {
+            v = v * 16 + (u32)std::HexDigitValue(x->s[x->pos]);
             Advance(x);
         }
         return v;
@@ -816,7 +799,7 @@ static u32 Escape(Lexer *x)
 // UTF-8, as GCC writes it.
 static void PutEscape(Lexer *x, u32 v, bool named)
 {
-    if (named && IsChar(v)) PutUtf8(&x->text, v);
+    if (named && std::IsScalarValue((i32)v)) PutUtf8(&x->text, v);
     else x->text.push((u8)v);
 }
 
@@ -877,7 +860,7 @@ static bool ScanWideString(Lexer *x, u8 prefix, u32 line, u32 col, u32 file)
             // octal escapes are one unit.
             bool named = x->s[x->pos] == 'u' || x->s[x->pos] == 'U';
             u32 v = Escape(x);
-            if (named && utf16 && IsChar(v)) PutUtf16(x, &first, v);
+            if (named && utf16 && std::IsScalarValue((i32)v)) PutUtf16(x, &first, v);
             else PutUnit(x, &first, utf16 ? v & 0xFFFF : v);
         } else if (utf16) {
             PutUtf16(x, &first, c);
@@ -1073,9 +1056,9 @@ static bool NextToken(Lexer *x)
         Advance(x);
         ok = ScanTriple(x, true, line, col, file);
         kind = Kind::StringLit;
-    } else if (c < 0x80 ? IsAlpha(c) || c == '_' : IsIdentCodePoint(CodeAt(x, x->pos), true)) {
+    } else if (c < 0x80 ? std::IsAlpha(c) || c == '_' : IsIdentCodePoint(CodeAt(x, x->pos), true)) {
         kind = ScanIdent(x, bstart);
-    } else if (IsDigit(c) || (c == '.' && IsDigit(n1))) {
+    } else if (std::IsDigit(c) || (c == '.' && std::IsDigit(n1))) {
         kind = ScanNumber(x);
     } else if (sic && c == '"' && n1 == '"' && ByteAt(x, x->pos + 2) == '"') {
         ok = ScanTriple(x, false, line, col, file);

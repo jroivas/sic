@@ -290,6 +290,12 @@ when it blocks a part. Some will show up soon:
   strings and structs) as one typed contiguous array, with `add` and indexing
   inlined. Until then, byte buffers are `std::buffer::Buffer`, which grows by
   its methods (`push`, `append`, `take`).
+- Calls into another module are never inlined. The lexer's character classes
+  moved to std (`std::IsDigit` & co) and its lexing went from 195 M to 225 M
+  instructions on the SQLite amalgamation (the stage: 453 M, the Rust lexer
+  431 M). To design, then fix in 0.3.x: small functions marked `inline` carry
+  their source in the module's manifest, as generic functions do, and the
+  caller compiles its own copy. It speeds sicpp (std's classes) too.
 - `dict` holds only int/string keys and word values. Compiler symbol tables
   need struct values.
 - The IR and AST want payload enums inside lists and recursive trees, which
