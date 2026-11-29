@@ -251,7 +251,7 @@ namespace file
         while (true) {
             if (buf->size == buf->capacity) {
                 u64 cap = buf->capacity < 4096 ? 4096 : buf->capacity * 2;
-                if (!buffer::SetCapacity(buf, cap))
+                if (!buf->set_capacity(cap))
                     return file::Status::OutOfMemory;
             }
             isize res;
