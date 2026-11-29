@@ -1777,6 +1777,8 @@ fn emit_folder_module(dir: &str, args: &Args) -> Result<(), Box<dyn std::error::
         combined.expr_types.extend(tu.expr_types);
         combined.strict_files.extend(tu.strict_files);
         combined.always_inline.extend(tu.always_inline);
+        combined.noinline.extend(tu.noinline);
+        combined.reg_vars.extend(tu.reg_vars);
         combined.weak_fns.extend(tu.weak_fns);
         combined.hidden.extend(tu.hidden);
         combined.visible.extend(tu.visible);
