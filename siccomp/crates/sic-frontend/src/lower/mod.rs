@@ -3090,8 +3090,10 @@ impl Lowerer {
                         is_async: m.is_async,
                         body: Some(body),
                         // A module's methods and ctor/dtor are exported so consumers
-                        // can link them (see `in_module`); a plain build keeps them local.
-                        storage: if in_module {
+                        // can link them (see `in_module`); a plain build keeps them local,
+                        // and so does a module for the methods of a `private` struct,
+                        // which no consumer can name (internal, they can be inlined).
+                        storage: if in_module && !(sdef.private && matches!(m.kind, MethodKind::Method)) {
                             None
                         } else {
                             Some(StorageClass::Static)
