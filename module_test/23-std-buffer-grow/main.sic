@@ -1,0 +1,38 @@
+// std::buffer::Buffer growing by its methods: a local buffer and a created one,
+// push/append/append_string, view, clear, take; SetCapacity still zeroes the new
+// storage. Returns the number of the first check that fails, 0 when all pass.
+import std;
+
+int main()
+{
+    std::buffer::Buffer b;
+    for (i32 i = 0; i < 1000; i++) {
+        if (!b.push((u8)('a' + i % 26))) return 1;
+    }
+    if (b.size != 1000 || b.capacity < 1000) return 2;
+    if (b.view()[0:3] != "abc" || b.view()[26:28] != "ab") return 3;
+
+    u8 raw[3];
+    raw[0] = 'x';
+    raw[1] = 0;
+    raw[2] = 'y';
+    b.clear();
+    if (b.size != 0 || b.capacity < 1000) return 4;
+    if (!b.append(raw, 3) || !b.append_string("-end")) return 5;
+    if (b.size != 7 || b.view() != "x\0y-end") return 6;
+
+    u64 n = b.size;
+    u8 *data = b.take();
+    if (data[2] != 'y' || n != 7) return 7;
+    if (b.size != 0 || b.capacity != 0 || b.data != NULL) return 8;
+    del data;
+    if (!b.push('z') || b.view() != "z") return 9;
+
+    auto c = std::buffer::Create(4) else return 10;
+    if (!c->append_string("hello, buffer") || std::buffer::Value(c) != "hello, buffer") return 11;
+    if (!std::buffer::SetCapacity(c, 100) || c->capacity != 100) return 12;
+    if (!std::buffer::SetSize(c, 100) || c->data[50] != 0) return 13;
+    if (!c->reserve(1000) || c->capacity < 1100) return 14;
+    del c;
+    return 0;
+}

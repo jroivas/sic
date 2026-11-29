@@ -200,6 +200,29 @@ std::buffer::SetCapacity(b, 100);      //    then the storage
 std::buffer::SetCapacity(b, 50);       // false: below the size
 ```
 
+Or let a buffer grow by itself. Its methods double the storage as needed, and a
+local `Buffer` (no `Create`) starts empty:
+
+| Method | Effect |
+|---|---|
+| `b.push(c)` | add the byte `c` |
+| `b.append(p, n)` | add the `n` bytes at `p` |
+| `b.append_string(s)` | add the bytes of `s` |
+| `b.reserve(n)` | make room for `n` more bytes |
+| `b.view()` | the contents as a `string` view, like `Value` |
+| `b.clear()` | empty the contents, keeping the storage |
+| `b.take()` | hand the storage over (the caller `del`s it), leaving the buffer empty |
+
+The ones that allocate return `false` when out of memory, leaving the buffer as
+it was.
+
+```sic
+std::buffer::Buffer out;
+out.append_string("id=");
+out.push('7');
+std::Println("{}", out.view());        // id=7
+```
+
 ## Threads
 
 `std::thread` runs a closure on a new POSIX thread:

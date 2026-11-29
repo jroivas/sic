@@ -1,7 +1,5 @@
 module std;
 
-#include <string.h>
-
 // Byte buffers: `capacity` bytes of storage, of which the first `size` are the
 // contents (0 <= size <= capacity always holds).
 //
@@ -9,6 +7,10 @@ module std;
 // shrinking is size first, then capacity:
 //   std::buffer::SetCapacity(b, 8192);   std::buffer::SetSize(b, 6000);
 //   std::buffer::SetSize(b, 100);        std::buffer::SetCapacity(b, 100);
+//
+// Or let it grow: a `Buffer` (a local one too, `std::buffer::Buffer b;`) adds
+// bytes with b.push(c), b.append(p, n) and b.append_string(s), doubling its
+// storage as needed.
 
 namespace buffer
 {
@@ -19,6 +21,80 @@ namespace buffer
         ~Buffer()
         {
             del data;
+        }
+
+        // Room for `more` bytes past the contents: the storage doubles until they
+        // fit. False (buffer unchanged) when it cannot be allocated.
+        bool reserve(Buffer *self, u64 more)
+        {
+            if (self->size + more <= self->capacity)
+                return true;
+            u64 cap = self->capacity < 64 ? 64 : self->capacity;
+            while (cap < self->size + more)
+                cap *= 2;
+            u8 *data = new u8(cap) else return false;
+            for (u64 i = 0; i < self->size; i++)
+                data[i] = self->data[i];
+            del self->data;
+            self->data = data;
+            self->capacity = cap;
+            return true;
+        }
+
+        // Add byte `c` to the contents. False when out of memory.
+        bool push(Buffer *self, u8 c)
+        {
+            if (self->size == self->capacity && !self->reserve(1))
+                return false;
+            self->data[self->size] = c;
+            self->size++;
+            return true;
+        }
+
+        // Add the `n` bytes at `p`. False (nothing added) when out of memory.
+        bool append(Buffer *self, const u8 *p, u64 n)
+        {
+            if (!self->reserve(n))
+                return false;
+            for (u64 i = 0; i < n; i++)
+                self->data[self->size + i] = p[i];
+            self->size += n;
+            return true;
+        }
+
+        // Add the bytes of `s`. False (nothing added) when out of memory.
+        bool append_string(Buffer *self, string s)
+        {
+            if (!self->reserve(s.size))
+                return false;
+            for (u64 i = 0; i < s.size; i++)
+                self->data[self->size + i] = (u8)s[i];
+            self->size += s.size;
+            return true;
+        }
+
+        // The contents as a `string` view, like Value: valid while the buffer
+        // lives and is not changed.
+        string view(Buffer *self)
+        {
+            return string.create(self->data, self->size);
+        }
+
+        // Empty the contents, keeping the storage.
+        void clear(Buffer *self)
+        {
+            self->size = 0;
+        }
+
+        // The storage, handed over: the caller `del`s it. The buffer is left
+        // empty, with no storage.
+        u8 *take(Buffer *self)
+        {
+            u8 *data = self->data;
+            self->data = NULL;
+            self->size = 0;
+            self->capacity = 0;
+            return data;
         }
     };
 
@@ -49,10 +125,10 @@ namespace buffer
         u8 *data = new u8(capacity > 0 ? capacity : 1);
         if (!data)
             return false;
-        if (b->size > 0)
-            memcpy(data, b->data, b->size);
-        if (capacity > b->size)
-            memset(data + b->size, 0, capacity - b->size);
+        for (u64 i = 0; i < b->size; i++)
+            data[i] = b->data[i];
+        for (u64 i = b->size; i < capacity; i++)
+            data[i] = 0;
         del b->data;
         b->data = data;
         b->capacity = capacity;
