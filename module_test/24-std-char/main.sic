@@ -1,0 +1,37 @@
+// std's character classes over all of ASCII, against C's <ctype.h>, and the
+// Unicode ones. Returns the number of the first check that fails, 0 when all
+// pass.
+import std;
+#include <ctype.h>
+
+int main()
+{
+    for (i32 c = 0; c < 128; c++) {
+        if (std::IsSpace(c) != (isspace(c) != 0)) return 1;
+        if (std::IsBlank(c) != (isblank(c) != 0)) return 2;
+        if (std::IsDigit(c) != (isdigit(c) != 0)) return 3;
+        if (std::IsHexDigit(c) != (isxdigit(c) != 0)) return 4;
+        if (std::IsUpper(c) != (isupper(c) != 0)) return 5;
+        if (std::IsLower(c) != (islower(c) != 0)) return 6;
+        if (std::IsAlpha(c) != (isalpha(c) != 0)) return 7;
+        if (std::IsAlnum(c) != (isalnum(c) != 0)) return 8;
+        if (std::IsPunct(c) != (ispunct(c) != 0)) return 9;
+        if (std::IsPrint(c) != (isprint(c) != 0)) return 10;
+        if (std::IsGraph(c) != (isgraph(c) != 0)) return 11;
+        if (std::IsCntrl(c) != (iscntrl(c) != 0)) return 12;
+        if (std::ToUpper(c) != toupper(c) || std::ToLower(c) != tolower(c)) return 13;
+        i32 h = std::HexDigitValue(c);
+        if (std::IsHexDigit(c) ? h < 0 || h > 15 : h != -1) return 14;
+    }
+    if (std::HexDigitValue('F') != 15 || std::HexDigitValue('a') != 10 || std::HexDigitValue('7') != 7) return 15;
+    if (std::IsAlpha(0xE9) || std::IsSpace(0xA0) || std::IsDigit(-1)) return 16;
+    if (!std::IsWhiteSpace(' ') || !std::IsWhiteSpace(11) || !std::IsWhiteSpace(0xA0)) return 17;
+    if (!std::IsWhiteSpace(0x2028) || !std::IsWhiteSpace(0x3000) || std::IsWhiteSpace(0x200B))
+        return 18;
+    if (!std::IsScalarValue(0) || !std::IsScalarValue(0x10FFFF) || !std::IsScalarValue(0xE000))
+        return 19;
+    if (std::IsScalarValue(0xD800) || std::IsScalarValue(0xDFFF) || std::IsScalarValue(0x110000))
+        return 20;
+    if (std::IsScalarValue(-1)) return 21;
+    return 0;
+}
