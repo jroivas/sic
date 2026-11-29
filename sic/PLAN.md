@@ -248,8 +248,9 @@ from its own location.
      headers are byte buffers. Pointer fields needed a fix to `--emit-crate`,
      in 0.3.x.
    - **Errors:** a message with its file, line and col.
-   - **Token kinds:** generated from `TokenKind`, in the same order; a Rust test
-     compares the names through `KindName(i)`, so the lists cannot drift.
+   - **Token kinds:** `enum Kind`, `TokenKind`'s variants in its order; a Rust
+     test compares the names (`.str`, through `KindName(i)`), so the two cannot
+     drift. No preprocessor: constants are `const`, and no libc header is used.
    - **Offsets:** the lexer reads the UTF-8 bytes in place, with no
      `Vec<char>`, and counts characters as it goes: the Rust parser gets char
      offsets, the SIC one will use bytes.
@@ -259,9 +260,9 @@ from its own location.
      SQLite are byte-identical whichever lexer runs. DIFFERENCES.md has the one
      deliberate difference, non-ASCII identifiers.
    - **Speed:** done. On the amalgamation the SIC stage costs as many
-     instructions as the Rust lexer, and takes as long. Of that, the SIC
-     lexing is about 210 M instructions, Rust's about 270 M, and the rest is
-     building the Rust tokens.
+     instructions as the Rust lexer (424 M against 431 M), and takes as long.
+     Of that, the SIC lexing is about 200 M instructions, Rust's about 270 M,
+     and the rest is building the Rust tokens.
    - **Tests:** sic/check.sh passes with `SIC_PARTS=lexer`. QEMU and kernel
      builds with it are still to run.
    - **Then:** the lexer joins the default set, and 0.4.0's CHANGELOG starts.
