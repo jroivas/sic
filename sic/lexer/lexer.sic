@@ -3,6 +3,8 @@
 // for sic/franken's lex stage. What differs on purpose is in sic/DIFFERENCES.md.
 module lexer;
 
+import std;
+
 // The token kinds: siccomp's `TokenKind`, in its order, with its names (Rust
 // gets a kind as its number; franken's tests check both against KindName).
 enum Kind {
@@ -50,59 +52,27 @@ static const usize TOKEN_WORDS = 8;
 static const u32 F_HIDDEN = 1 << 16;
 static const u32 F_TEXT = 1 << 17;
 
-// A growing byte buffer.
-struct Bytes {
-    u8 *p;
-    usize n;
-    usize cap;
-}
-
-static void Reserve(Bytes *b, usize more)
-{
-    if (b->n + more <= b->cap) return;
-    usize cap = b->cap < 256 ? 256 : b->cap;
-    while (cap < b->n + more) cap *= 2;
-    u8 *p = new u8(cap);
-    for (usize i = 0; i < b->n; i++) p[i] = b->p[i];
-    if (b->p != NULL) del b->p;
-    b->p = p;
-    b->cap = cap;
-}
-
-static void Put(Bytes *b, u8 c)
-{
-    if (b->n == b->cap) Reserve(b, 1);
-    b->p[b->n] = c;
-    b->n++;
-}
-
-static void PutBytes(Bytes *b, u8 *s, usize len)
-{
-    Reserve(b, len);
-    for (usize i = 0; i < len; i++) b->p[b->n + i] = s[i];
-    b->n += len;
-}
-
-static void PutUtf8(Bytes *b, u32 c)
+// Writing into a byte buffer (std::buffer::Buffer, which grows as needed).
+static void PutUtf8(std::buffer::Buffer *b, u32 c)
 {
     if (c < 0x80) {
-        Put(b, (u8)c);
+        b->push((u8)c);
     } else if (c < 0x800) {
-        Put(b, (u8)(0xC0 | (c >> 6)));
-        Put(b, (u8)(0x80 | (c & 63)));
+        b->push((u8)(0xC0 | (c >> 6)));
+        b->push((u8)(0x80 | (c & 63)));
     } else if (c < 0x10000) {
-        Put(b, (u8)(0xE0 | (c >> 12)));
-        Put(b, (u8)(0x80 | ((c >> 6) & 63)));
-        Put(b, (u8)(0x80 | (c & 63)));
+        b->push((u8)(0xE0 | (c >> 12)));
+        b->push((u8)(0x80 | ((c >> 6) & 63)));
+        b->push((u8)(0x80 | (c & 63)));
     } else {
-        Put(b, (u8)(0xF0 | (c >> 18)));
-        Put(b, (u8)(0x80 | ((c >> 12) & 63)));
-        Put(b, (u8)(0x80 | ((c >> 6) & 63)));
-        Put(b, (u8)(0x80 | (c & 63)));
+        b->push((u8)(0xF0 | (c >> 18)));
+        b->push((u8)(0x80 | ((c >> 12) & 63)));
+        b->push((u8)(0x80 | ((c >> 6) & 63)));
+        b->push((u8)(0x80 | (c & 63)));
     }
 }
 
-static void PutDecimal(Bytes *b, u32 v)
+static void PutDecimal(std::buffer::Buffer *b, u32 v)
 {
     u8 digits[12];
     i32 k = 0;
@@ -113,11 +83,11 @@ static void PutDecimal(Bytes *b, u32 v)
     } while (v > 0);
     while (k > 0) {
         k--;
-        Put(b, digits[k]);
+        b->push(digits[k]);
     }
 }
 
-static void PutHex(Bytes *b, u32 v)
+static void PutHex(std::buffer::Buffer *b, u32 v)
 {
     u8 digits[8];
     i32 k = 0;
@@ -129,7 +99,7 @@ static void PutHex(Bytes *b, u32 v)
     } while (v > 0);
     while (k > 0) {
         k--;
-        Put(b, digits[k]);
+        b->push(digits[k]);
     }
 }
 
@@ -209,9 +179,9 @@ struct Lexer {
     u32 *data;
     usize count;
     usize cap;
-    Bytes text;
-    Bytes files;
-    Bytes system;
+    std::buffer::Buffer text;
+    std::buffer::Buffer files;
+    std::buffer::Buffer system;
     u32 nfiles;
     bool failed;
     string error;
@@ -293,7 +263,7 @@ static void Emit(Lexer *x, Kind kind, usize bstart, u32 cstart, u32 line, u32 co
     if (x->has_text) head |= F_TEXT;
     w[0] = head;
     w[1] = (u32)bstart;
-    w[2] = x->has_text ? (u32)(x->text.n - x->tok_text) : (u32)x->pos;
+    w[2] = x->has_text ? (u32)(x->text.size - x->tok_text) : (u32)x->pos;
     w[3] = cstart;
     w[4] = x->cpos;
     w[5] = line;
@@ -306,7 +276,7 @@ static void Emit(Lexer *x, Kind kind, usize bstart, u32 cstart, u32 line, u32 co
 static void EmitEof(Lexer *x)
 {
     x->has_text = true;
-    x->tok_text = x->text.n;
+    x->tok_text = x->text.size;
     Emit(x, Kind::Eof, 0, 0, x->line, x->col, x->file);
     u32 *w = x->data + (x->count - 1) * TOKEN_WORDS;
     w[0] = (u32)Kind::Eof | F_TEXT;
@@ -318,7 +288,7 @@ static void EmitEof(Lexer *x)
 static void OwnText(Lexer *x)
 {
     x->has_text = true;
-    x->tok_text = x->text.n;
+    x->tok_text = x->text.size;
 }
 
 static void SkipSpaceAndComments(Lexer *x)
@@ -532,16 +502,17 @@ static void LineMarker(Lexer *x)
         if (x->pos < x->n && x->s[x->pos] == '"') Advance(x);
         usize len = ne - ns;
         if (HasFlag3(x, x->pos, eol)) {
-            PutBytes(&x->system, x->s + ns, len);
-            Put(&x->system, '\n');
+            x->system.append(x->s + ns, len);
+            x->system.push('\n');
         }
         bool same = x->file != 0 && x->file_len == len;
-        for (usize k = 0; same && k < len; k++) same = x->files.p[x->file_at + k] == x->s[ns + k];
+        for (usize k = 0; same && k < len; k++)
+            same = x->files.data[x->file_at + k] == x->s[ns + k];
         if (!same) {
-            x->file_at = x->files.n;
+            x->file_at = x->files.size;
             x->file_len = len;
-            PutBytes(&x->files, x->s + ns, len);
-            Put(&x->files, '\n');
+            x->files.append(x->s + ns, len);
+            x->files.push('\n');
             x->nfiles++;
             x->file = x->nfiles;
         }
@@ -705,7 +676,7 @@ static Kind ScanIdent(Lexer *x, usize start)
     // `true`/`false`: `bool` in SIC, the integers 1 and 0 in C.
     if ((len == 4 && w0 == 't' && w == "true") || (len == 5 && w0 == 'f' && w == "false")) {
         OwnText(x);
-        Put(&x->text, len == 4 ? '1' : '0');
+        x->text.push(len == 4 ? '1' : '0');
         return sic ? Kind::BoolLit : Kind::IntLit;
     }
     // Every keyword is 2 to 20 bytes and starts with a lowercase letter, `_`,
@@ -846,7 +817,7 @@ static u32 Escape(Lexer *x)
 static void PutEscape(Lexer *x, u32 v, bool named)
 {
     if (named && IsChar(v)) PutUtf8(&x->text, v);
-    else Put(&x->text, (u8)v);
+    else x->text.push((u8)v);
 }
 
 // A string literal: its bytes (escapes decoded; not necessarily UTF-8).
@@ -864,7 +835,7 @@ static bool ScanString(Lexer *x, u32 line, u32 col, u32 file)
             bool named = x->s[x->pos] == 'u' || x->s[x->pos] == 'U';
             PutEscape(x, Escape(x), named);
         } else {
-            PutBytes(&x->text, x->s + at, x->pos - at);
+            x->text.append(x->s + at, x->pos - at);
         }
     }
     return true;
@@ -872,7 +843,7 @@ static bool ScanString(Lexer *x, u32 line, u32 col, u32 file)
 
 static void PutUnit(Lexer *x, bool *first, u32 u)
 {
-    if (!*first) Put(&x->text, ',');
+    if (!*first) x->text.push(',');
     *first = false;
     PutHex(&x->text, u);
 }
@@ -893,7 +864,7 @@ static bool ScanWideString(Lexer *x, u8 prefix, u32 line, u32 col, u32 file)
 {
     Advance(x);
     OwnText(x);
-    Put(&x->text, prefix);
+    x->text.push(prefix);
     bool utf16 = prefix == 'u' || (prefix == 'L' && x->wchar16);
     bool first = true;
     while (true) {
@@ -938,7 +909,7 @@ static bool ScanTriple(Lexer *x, bool raw, u32 line, u32 col, u32 file)
         usize at = x->pos;
         u32 c = Advance(x);
         if (raw) {
-            PutBytes(&x->text, x->s + at, x->pos - at);
+            x->text.append(x->s + at, x->pos - at);
             continue;
         }
         if (c == '\n') {
@@ -947,7 +918,7 @@ static bool ScanTriple(Lexer *x, bool raw, u32 line, u32 col, u32 file)
         }
         if (pending_newline) {
             if (c == ' ' || c == '\t' || c == '\r') continue;
-            if (x->text.n > x->tok_text) Put(&x->text, ' ');
+            if (x->text.size > x->tok_text) x->text.push(' ');
             pending_newline = false;
         }
         if (c == '\\') {
@@ -955,7 +926,7 @@ static bool ScanTriple(Lexer *x, bool raw, u32 line, u32 col, u32 file)
             bool named = x->s[x->pos] == 'u' || x->s[x->pos] == 'U';
             PutEscape(x, Escape(x), named);
         } else {
-            PutBytes(&x->text, x->s + at, x->pos - at);
+            x->text.append(x->s + at, x->pos - at);
         }
     }
     return true;
@@ -975,7 +946,7 @@ static bool ScanChar(Lexer *x, u8 prefix, u32 line, u32 col, u32 file)
     }
     if (x->pos < x->n && x->s[x->pos] == '\'') Advance(x);
     OwnText(x);
-    if (prefix != 0) Put(&x->text, prefix);
+    if (prefix != 0) x->text.push(prefix);
     PutDecimal(&x->text, v);
     return true;
 }
@@ -1145,7 +1116,7 @@ Tokens Lex(string src, i32 lang, bool c23, bool wchar16)
         if (x.pos >= x.n) {
             // Eof: no offsets, pack or visibility; its text is "".
             x.has_text = true;
-            x.tok_text = x.text.n;
+            x.tok_text = x.text.size;
             EmitEof(&x);
             break;
         }
@@ -1158,12 +1129,12 @@ Tokens Lex(string src, i32 lang, bool c23, bool wchar16)
     Tokens t;
     t.count = x.count;
     t.data = x.data;
-    t.text_size = x.text.n;
-    t.text = x.text.p;
-    t.files_size = x.files.n;
-    t.files = x.files.p;
-    t.system_size = x.system.n;
-    t.system = x.system.p;
+    t.text_size = x.text.size;
+    t.text = x.text.take();
+    t.files_size = x.files.size;
+    t.files = x.files.take();
+    t.system_size = x.system.size;
+    t.system = x.system.take();
     t.error = x.error;
     t.error_line = x.error_line;
     t.error_col = x.error_col;

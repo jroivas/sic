@@ -2,7 +2,9 @@
 //! is a SIC folder module `sic/<part>/` built with `--emit-crate`: the library
 //! `sic/<part>/lib<part>.a` and its bindings `sic/<part>/rust/src/bindings.rs`,
 //! included as `SIC_<PART>_BINDINGS`. A part that is not built is left out, and
-//! its Rust stage runs. (The sicpp module and libstd come in through the sic crate.)
+//! its Rust stage runs. Parts use std, so with any part libstd (the sysroot's,
+//! which ./build.sh installed) is linked too. (The sicpp module comes in through
+//! the sic crate.)
 
 use std::path::Path;
 
@@ -13,6 +15,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let sic_dir = Path::new(&manifest).join("..");
+    let std_dir = sic_dir.join("../siccomp/target/lib/sic");
+    println!("cargo:rerun-if-changed={}", std_dir.join("libstd.a").display());
+    let mut any = false;
     for part in PARTS {
         println!("cargo:rustc-check-cfg=cfg(sic_{})", part);
         let dir = sic_dir.join(part);
@@ -24,5 +29,11 @@ fn main() {
         println!("cargo:rustc-env=SIC_{}_BINDINGS={}", part.to_uppercase(), bindings.canonicalize().unwrap().display());
         println!("cargo:rustc-link-search=native={}", dir.display());
         println!("cargo:rustc-link-lib=static={}", part);
+        any = true;
+    }
+    if any {
+        println!("cargo:rustc-link-search=native={}", std_dir.display());
+        println!("cargo:rustc-link-lib=static=std");
+        println!("cargo:rustc-link-lib=m");
     }
 }
