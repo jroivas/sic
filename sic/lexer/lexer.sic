@@ -141,370 +141,8 @@ static bool IsIdentCodePoint(u32 c, bool start)
 static const i32 LANG_C = 0;
 static const i32 LANG_SIC = 1;
 
-struct Lexer {
-    string src;
-    u8 *s;          // the source's bytes (src's own; every read is below n)
-    usize n;
-    usize pos;      // byte index
-    u32 cpos;       // char index (Rust's token offsets)
-    u32 line;
-    u32 col;
-    u32 file;       // index into files + 1, 0: none
-    usize file_at;  // the current file's name in `files`
-    usize file_len;
-    i32 lang;
-    bool c23;
-    bool wchar16;   // `L"…"` is UTF-16 (-fshort-wchar)
-    u32 pack;
-    list<i32> pack_stack;
-    list<i32> visibility;
-    bool hidden;    // the top of `visibility` is hidden
-    u32 *data;
-    usize count;
-    usize cap;
-    std::buffer::Buffer text;
-    std::buffer::Buffer files;
-    std::buffer::Buffer system;
-    u32 nfiles;
-    bool failed;
-    string error;
-    u32 error_line;
-    u32 error_col;
-    u32 error_file;
-    // The token being scanned: where it starts, and whether its text is in `text`.
-    usize tok_text;
-    bool has_text;
-}
-
-static u8 ByteAt(Lexer *x, usize i) { return i < x->n ? x->s[i] : 0; }
-
 // The byte length of the UTF-8 sequence starting with `b`.
 static usize SeqLen(u8 b) { return b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4; }
-
-static u32 CodeAt(Lexer *x, usize i)
-{
-    u8 b = x->s[i];
-    if (b < 0x80) return b;
-    if (b < 0xE0) return ((u32)(b & 31) << 6) | (x->s[i + 1] & 63);
-    if (b < 0xF0)
-        return ((u32)(b & 15) << 12) | ((u32)(x->s[i + 1] & 63) << 6) | (x->s[i + 2] & 63);
-    return ((u32)(b & 7) << 18) | ((u32)(x->s[i + 1] & 63) << 12) | ((u32)(x->s[i + 2] & 63) << 6)
-        | (x->s[i + 3] & 63);
-}
-
-// One character on: its code point.
-static u32 Advance(Lexer *x)
-{
-    u8 b = x->s[x->pos];
-    u32 c = b;
-    if (b < 0x80) {
-        x->pos++;
-    } else {
-        c = CodeAt(x, x->pos);
-        x->pos += SeqLen(b);
-    }
-    x->cpos++;
-    if (b == '\n') {
-        x->line++;
-        x->col = 1;
-    } else {
-        x->col++;
-    }
-    return c;
-}
-
-// At least two characters left.
-static bool TwoLeft(Lexer *x) { return x->pos < x->n && x->pos + SeqLen(x->s[x->pos]) < x->n; }
-
-static bool Fail(Lexer *x, string msg, u32 line, u32 col, u32 file)
-{
-    x->failed = true;
-    x->error = msg;
-    x->error_line = line;
-    x->error_col = col;
-    x->error_file = file;
-    return false;
-}
-
-// Room for twice the tokens: not inlined, so Emit stays small enough to be.
-__attribute__((noinline)) static void Grow(Lexer *x)
-{
-    usize cap = x->cap < 1024 ? 1024 : x->cap * 2;
-    u32 *d = new u32(cap * TOKEN_WORDS);
-    for (usize i = 0; i < x->count * TOKEN_WORDS; i++) d[i] = x->data[i];
-    if (x->data != NULL) del x->data;
-    x->data = d;
-    x->cap = cap;
-}
-
-static void Emit(Lexer *x, Kind kind, usize bstart, u32 cstart, u32 line, u32 col, u32 file)
-{
-    if (x->count == x->cap) Grow(x);
-    u32 *w = x->data + x->count * TOKEN_WORDS;
-    u32 head = (u32)kind | (x->pack << 8);
-    if (x->hidden) head |= F_HIDDEN;
-    if (x->has_text) head |= F_TEXT;
-    w[0] = head;
-    w[1] = (u32)bstart;
-    w[2] = x->has_text ? (u32)(x->text.size - x->tok_text) : (u32)x->pos;
-    w[3] = cstart;
-    w[4] = x->cpos;
-    w[5] = line;
-    w[6] = col;
-    w[7] = file;
-    x->count++;
-}
-
-// Eof: no offsets, pack or visibility, and the text "".
-static void EmitEof(Lexer *x)
-{
-    x->has_text = true;
-    x->tok_text = x->text.size;
-    Emit(x, Kind::Eof, 0, 0, x->line, x->col, x->file);
-    u32 *w = x->data + (x->count - 1) * TOKEN_WORDS;
-    w[0] = (u32)Kind::Eof | F_TEXT;
-    w[2] = 0;
-    w[4] = 0;
-}
-
-// The token's text goes to `text` from here.
-static void OwnText(Lexer *x)
-{
-    x->has_text = true;
-    x->tok_text = x->text.size;
-}
-
-static void SkipSpaceAndComments(Lexer *x)
-{
-    while (true) {
-        while (x->pos < x->n) {
-            u8 b = x->s[x->pos];
-            if (b == '\n') {
-                x->line++;
-                x->col = 0;
-            } else if (!IsSkipSpace(b)) {
-                break;
-            }
-            x->pos++;
-            x->cpos++;
-            x->col++;
-        }
-        if (x->pos + 1 < x->n && x->s[x->pos] == '/' && x->s[x->pos + 1] == '/') {
-            while (x->pos < x->n && x->s[x->pos] != '\n') Advance(x);
-            continue;
-        }
-        if (x->pos + 1 < x->n && x->s[x->pos] == '/' && x->s[x->pos + 1] == '*') {
-            Advance(x);
-            Advance(x);
-            while (TwoLeft(x) && !(x->s[x->pos] == '*' && x->s[x->pos + 1] == '/')) Advance(x);
-            if (TwoLeft(x)) {
-                Advance(x);
-                Advance(x);
-            }
-            continue;
-        }
-        break;
-    }
-}
-
-// ── Line markers and pragmas ────────────────────────────────────────────────
-
-// The first index in [i, end) that is not Unicode white space.
-static usize TrimStart(Lexer *x, usize i, usize end)
-{
-    while (i < end) {
-        u32 c = CodeAt(x, i);
-        if (!std::IsWhiteSpace((i32)c)) break;
-        i += SeqLen(x->s[i]);
-    }
-    return i;
-}
-
-// The end of [i, end) without its trailing Unicode white space.
-static usize TrimEnd(Lexer *x, usize i, usize end)
-{
-    while (end > i) {
-        usize k = end - 1;
-        while (k > i && (x->s[k] & 0xC0) == 0x80) k--;
-        if (!std::IsWhiteSpace((i32)CodeAt(x, k))) break;
-        end = k;
-    }
-    return end;
-}
-
-static bool HasPrefix(Lexer *x, usize i, usize end, string word)
-{
-    if (end - i < word.size) return false;
-    for (usize k = 0; k < word.size; k++) {
-        if (x->s[i + k] != (u8)word[k]) return false;
-    }
-    return true;
-}
-
-static bool Is(Lexer *x, usize i, usize end, string word)
-{
-    return end - i == word.size && HasPrefix(x, i, end, word);
-}
-
-// A `#pragma pack` level: Rust's `u8` parse (an optional `+`, digits, at most
-// 255), a power of two; -1 when it is not one.
-static i32 PackNumber(Lexer *x, usize i, usize end)
-{
-    if (i < end && x->s[i] == '+') i++;
-    if (i == end) return -1;
-    u32 v = 0;
-    for (usize k = i; k < end; k++) {
-        if (!std::IsDigit(x->s[k])) return -1;
-        v = v * 10 + (x->s[k] - '0');
-        if (v > 255) return -1;
-    }
-    if (v == 0 || (v & (v - 1)) != 0) return -1;
-    return (i32)v;
-}
-
-// `#pragma pack(…)`: `()`, `(n)`, `(push[, id][, n])`, `(pop[, id])`, between
-// `a` and `end` (the `)`). An identifier names a pushed level; none of the code
-// sic takes uses that, and it is read like the plain form. Anything else (`show`)
-// changes nothing.
-static void PragmaPack(Lexer *x, usize a, usize end)
-{
-    bool first = true;
-    bool push = false;
-    usize i = a;
-    while (i <= end) {
-        usize j = i;
-        while (j < end && x->s[j] != ',') j++;
-        usize ws = TrimStart(x, i, j);
-        usize we = TrimEnd(x, ws, j);
-        i = j + 1;
-        if (ws == we) continue;
-        if (first) {
-            first = false;
-            if (Is(x, ws, we, "push")) {
-                x->pack_stack.add((i32)x->pack);
-                push = true;
-            } else if (Is(x, ws, we, "pop")) {
-                x->pack = 0;
-                if (x->pack_stack.size > 0) x->pack = (u32)x->pack_stack.pop();
-                return;
-            } else {
-                i32 n = PackNumber(x, ws, we);
-                if (n > 0) x->pack = (u32)n;
-                return;
-            }
-        } else if (push) {
-            i32 n = PackNumber(x, ws, we);
-            if (n > 0) {
-                x->pack = (u32)n;
-                return;
-            }
-        }
-    }
-    if (first) x->pack = 0;
-}
-
-static void Pragma(Lexer *x, usize at, usize end)
-{
-    usize r = TrimStart(x, at, end);
-    if (HasPrefix(x, r, end, "pack")) {
-        usize a = TrimStart(x, r + 4, end);
-        if (a < end && x->s[a] == '(') {
-            usize close = a + 1;
-            while (close < end && x->s[close] != ')') close++;
-            PragmaPack(x, a + 1, close);
-        }
-    }
-    if (HasPrefix(x, r, end, "GCC")) {
-        usize v = TrimStart(x, r + 3, end);
-        if (HasPrefix(x, v, end, "visibility")) {
-            v = TrimStart(x, v + 10, end);
-            if (HasPrefix(x, v, end, "pop")) {
-                if (x->visibility.size > 0) x->visibility.pop();
-            } else if (HasPrefix(x, v, end, "push")) {
-                usize k = TrimStart(x, v + 4, end);
-                if (k < end && x->s[k] == '(') {
-                    usize close = k + 1;
-                    while (close < end && x->s[close] != ')') close++;
-                    usize ws = TrimStart(x, k + 1, close);
-                    usize we = TrimEnd(x, ws, close);
-                    bool hidden = Is(x, ws, we, "hidden") || Is(x, ws, we, "internal");
-                    x->visibility.add(hidden ? 1 : 0);
-                }
-            }
-            usize depth = x->visibility.size;
-            x->hidden = depth > 0 && x->visibility[depth - 1] != 0;
-        }
-    }
-}
-
-// Whether [i, end) has the white-space separated word `3`.
-static bool HasFlag3(Lexer *x, usize i, usize end)
-{
-    while (true) {
-        i = TrimStart(x, i, end);
-        if (i >= end) return false;
-        usize j = i;
-        while (j < end && !std::IsWhiteSpace((i32)CodeAt(x, j))) j += SeqLen(x->s[j]);
-        if (j - i == 1 && x->s[i] == '3') return true;
-        i = j;
-    }
-}
-
-// A line marker, `# 42 "foo.c" 1`: the line after it is line 42 of foo.c. Or a
-// directive the preprocessor left: `#pragma pack` and `#pragma GCC visibility`
-// are read (they lay out and mark what follows); the rest is skipped.
-static void LineMarker(Lexer *x)
-{
-    usize eol = x->pos;
-    while (eol < x->n && x->s[eol] != '\n') eol++;
-    usize d = TrimStart(x, x->pos + 1, eol);
-    if (HasPrefix(x, d, eol, "pragma")) Pragma(x, d + 6, eol);
-
-    Advance(x);
-    while (x->pos < x->n && x->s[x->pos] == ' ') Advance(x);
-    u32 target = x->line;
-    if (x->pos < x->n && std::IsDigit(x->s[x->pos])) {
-        u64 v = 0;
-        bool ok = true;
-        while (x->pos < x->n && std::IsDigit(x->s[x->pos])) {
-            u32 c = Advance(x);
-            v = v * 10 + (c - '0');
-            if (v > 0xFFFFFFFF) {
-                ok = false;
-                v = 0;
-            }
-        }
-        if (ok) target = (u32)v;
-    }
-    while (x->pos < x->n && x->s[x->pos] == ' ') Advance(x);
-    if (x->pos < x->n && x->s[x->pos] == '"') {
-        Advance(x);
-        usize ns = x->pos;
-        while (x->pos < x->n && x->s[x->pos] != '"' && x->s[x->pos] != '\n') Advance(x);
-        usize ne = x->pos;
-        if (x->pos < x->n && x->s[x->pos] == '"') Advance(x);
-        usize len = ne - ns;
-        if (HasFlag3(x, x->pos, eol)) {
-            x->system.append(x->s + ns, len);
-            x->system.push('\n');
-        }
-        bool same = x->file != 0 && x->file_len == len;
-        for (usize k = 0; same && k < len; k++)
-            same = x->files.data[x->file_at + k] == x->s[ns + k];
-        if (!same) {
-            x->file_at = x->files.size;
-            x->file_len = len;
-            x->files.append(x->s + ns, len);
-            x->files.push('\n');
-            x->nfiles++;
-            x->file = x->nfiles;
-        }
-    }
-    while (x->pos < x->n && x->s[x->pos] != '\n') Advance(x);
-    if (x->pos < x->n) Advance(x);
-    x->line = target;
-    x->col = 1;
-}
 
 // ── Keywords ────────────────────────────────────────────────────────────────
 
@@ -624,457 +262,852 @@ static void InitWords()
     Word(c, "thread_local", Kind::ThreadLocal);
 }
 
-// What follows `pos` past spaces and tabs.
-static u8 NextNonBlank(Lexer *x)
-{
-    usize i = x->pos;
-    while (i < x->n && (x->s[i] == ' ' || x->s[i] == '\t')) i++;
-    return ByteAt(x, i);
-}
+// The lexer's state and its steps; private to the module, so its methods stay
+// internal and inline.
+private struct Lexer {
+    string src;
+    u8 *s;          // the source's bytes (src's own; every read is below n)
+    usize n;
+    usize pos;      // byte index
+    u32 cpos;       // char index (Rust's token offsets)
+    u32 line;
+    u32 col;
+    u32 file;       // index into files + 1, 0: none
+    usize file_at;  // the current file's name in `files`
+    usize file_len;
+    i32 lang;
+    bool c23;
+    bool wchar16;   // `L"…"` is UTF-16 (-fshort-wchar)
+    u32 pack;
+    list<i32> pack_stack;
+    list<i32> visibility;
+    bool hidden;    // the top of `visibility` is hidden
+    u32 *data;
+    usize count;
+    usize cap;
+    std::buffer::Buffer text;
+    std::buffer::Buffer files;
+    std::buffer::Buffer system;
+    u32 nfiles;
+    bool failed;
+    string error;
+    u32 error_line;
+    u32 error_col;
+    u32 error_file;
+    // The token being scanned: where it starts, and whether its text is in `text`.
+    usize tok_text;
+    bool has_text;
 
-static Kind ScanIdent(Lexer *x, usize start)
-{
-    while (x->pos < x->n) {
-        // A run of ASCII on at once; a character past it one at a time.
-        usize i = x->pos;
-        while (i < x->n && (std::IsAlnum(x->s[i]) || x->s[i] == '_')) i++;
-        u32 k = (u32)(i - x->pos);
-        x->pos = i;
-        x->cpos += k;
-        x->col += k;
-        if (i >= x->n || x->s[i] < 0x80 || !IsIdentCodePoint(CodeAt(x, i), false)) break;
-        Advance(x);
-    }
-    string w = x->src[start:x->pos];
-    usize len = x->pos - start;
-    u8 w0 = x->s[start];
-    bool sic = x->lang == LANG_SIC;
-    // Before C23 these are ordinary identifiers in C (`<stdbool.h>` makes macros
-    // of some; Linux has its own `true`/`false` enumerators).
-    if (!sic && !x->c23 && len >= 4 && len <= 13
-        && (w == "bool" || w == "true" || w == "false" || w == "nullptr" || w == "alignas"
-            || w == "thread_local" || w == "static_assert")) {
-        return Kind::Ident;
-    }
-    // `true`/`false`: `bool` in SIC, the integers 1 and 0 in C.
-    if ((len == 4 && w0 == 't' && w == "true") || (len == 5 && w0 == 'f' && w == "false")) {
-        OwnText(x);
-        x->text.push(len == 4 ? '1' : '0');
-        return sic ? Kind::BoolLit : Kind::IntLit;
-    }
-    // Every keyword is 2 to 20 bytes and starts with a lowercase letter, `_`,
-    // or (SIC's `Task` and `Fn`) `T` or `F`.
-    if (len < 2 || len > 20 || !((w0 >= 'a' && w0 <= 'z') || w0 == '_' || w0 == 'T' || w0 == 'F'))
-        return Kind::Ident;
-    i32 k = 0;
-    if (sic) k = g_sic_words[w];
-    if (k == 0) k = g_c_words[w];
-    if (k == 0) return Kind::Ident;
-    Kind kind = (Kind)(k - 1);
-    if (kind == Kind::TypeName) {
-        // `list`/`set` are types only where a type goes: before `<`, `*` or a
-        // name; `Fn`/`weak` only before `<`. Elsewhere they are names.
-        if (w == "list" || w == "set") {
-            u8 c = NextNonBlank(x);
-            if (!(c == '<' || c == '*' || std::IsAlpha(c) || c == '_')) return Kind::Ident;
-        } else if (w == "Fn" || w == "weak") {
-            if (NextNonBlank(x) != '<') return Kind::Ident;
-        }
-    }
-    return kind;
-}
+    u8 byte_at(Lexer *self, usize i) { return i < self->n ? self->s[i] : 0; }
 
-// ── Numbers ─────────────────────────────────────────────────────────────────
+    u32 code_at(Lexer *self, usize i)
+    {
+        u8 b = self->s[i];
+        if (b < 0x80) return b;
+        if (b < 0xE0) return ((u32)(b & 31) << 6) | (self->s[i + 1] & 63);
+        if (b < 0xF0)
+            return ((u32)(b & 15) << 12) | ((u32)(self->s[i + 1] & 63) << 6) | (self->s[i + 2] & 63);
+        return ((u32)(b & 7) << 18) | ((u32)(self->s[i + 1] & 63) << 12) | ((u32)(self->s[i + 2] & 63) << 6)
+            | (self->s[i + 3] & 63);
+    }
 
-static Kind ScanNumber(Lexer *x)
-{
-    bool is_float = false;
-    u8 c = ByteAt(x, x->pos);
-    u8 c2 = ByteAt(x, x->pos + 1);
-    if (c == '0' && (c2 == 'x' || c2 == 'X')) {
-        Advance(x);
-        Advance(x);
-        while (x->pos < x->n && std::IsHexDigit(x->s[x->pos])) Advance(x);
-        // A hex float: `.hexdigits` and a binary exponent (`0x1p64`, `0x1.8p-3`).
-        if (ByteAt(x, x->pos) == '.' && x->pos < x->n) {
-            is_float = true;
-            Advance(x);
-            while (x->pos < x->n && std::IsHexDigit(x->s[x->pos])) Advance(x);
-        }
-        if (x->pos < x->n && (x->s[x->pos] == 'p' || x->s[x->pos] == 'P')) {
-            is_float = true;
-            Advance(x);
-            if (x->pos < x->n && (x->s[x->pos] == '+' || x->s[x->pos] == '-')) Advance(x);
-            while (x->pos < x->n && std::IsDigit(x->s[x->pos])) Advance(x);
-        }
-    } else if (c == '0' && (c2 == 'b' || c2 == 'B')) {
-        Advance(x);
-        Advance(x);
-        while (x->pos < x->n && (x->s[x->pos] == '0' || x->s[x->pos] == '1')) Advance(x);
-    } else {
-        while (x->pos < x->n && std::IsDigit(x->s[x->pos])) Advance(x);
-        if (x->pos < x->n && x->s[x->pos] == '.') {
-            is_float = true;
-            Advance(x);
-            while (x->pos < x->n && std::IsDigit(x->s[x->pos])) Advance(x);
-        }
-        if (x->pos < x->n && (x->s[x->pos] == 'e' || x->s[x->pos] == 'E')) {
-            is_float = true;
-            Advance(x);
-            if (x->pos < x->n && (x->s[x->pos] == '+' || x->s[x->pos] == '-')) Advance(x);
-            while (x->pos < x->n && std::IsDigit(x->s[x->pos])) Advance(x);
-        }
-    }
-    // Suffixes: u, l, f and their mixes; `f`/`F` may carry a C23 `_FloatN` width
-    // (`1.0f128`); one GNU imaginary `i`/`j` (`1.0fi`, `2i`) unless a name goes on.
-    bool imaginary = false;
-    while (x->pos < x->n) {
-        u8 s = x->s[x->pos];
-        bool suffix = s == 'u' || s == 'U' || s == 'l' || s == 'L' || s == 'f' || s == 'F';
-        bool imag = s == 'i' || s == 'j' || s == 'I' || s == 'J';
-        if (!suffix) {
-            if (imaginary || !imag) break;
-            u8 nx = ByteAt(x, x->pos + 1);
-            bool more = std::IsAlnum(nx)
-                && !(nx == 'f' || nx == 'F' || nx == 'l' || nx == 'L' || nx == 'u' || nx == 'U');
-            if (more) break;
-            imaginary = true;
-        }
-        Advance(x);
-        if (s == 'f' || s == 'F') {
-            is_float = true;
-            while (x->pos < x->n && std::IsDigit(x->s[x->pos])) Advance(x);
-        }
-    }
-    return is_float ? Kind::FloatLit : Kind::IntLit;
-}
-
-// ── Strings and characters ──────────────────────────────────────────────────
-
-// An escape's value, the `\` read: one character, octal (1-3 digits), `\u`/`\U`
-// (4/8 hex digits) or `\x` (any number of hex digits, wrapping).
-static u32 Escape(Lexer *x)
-{
-    u32 c = Advance(x);
-    if (c >= '0' && c <= '7') {
-        u32 v = c - '0';
-        i32 count = 1;
-        while (count < 3 && x->pos < x->n && x->s[x->pos] >= '0' && x->s[x->pos] <= '7') {
-            v = v * 8 + (x->s[x->pos] - '0');
-            Advance(x);
-            count++;
-        }
-        return v;
-    }
-    if (c == 'u' || c == 'U') {
-        u32 v = 0;
-        i32 digits = c == 'u' ? 4 : 8;
-        for (i32 k = 0; k < digits && x->pos < x->n && std::IsHexDigit(x->s[x->pos]); k++) {
-            v = v * 16 + (u32)std::HexDigitValue(x->s[x->pos]);
-            Advance(x);
-        }
-        return v;
-    }
-    if (c == 'x' || c == 'X') {
-        u32 v = 0;
-        while (x->pos < x->n && std::IsHexDigit(x->s[x->pos])) {
-            v = v * 16 + (u32)std::HexDigitValue(x->s[x->pos]);
-            Advance(x);
-        }
-        return v;
-    }
-    switch (c) {
-        case 'n': return '\n';
-        case 't': return '\t';
-        case 'r': return '\r';
-        case 'a': return 7;
-        case 'b': return 8;
-        case 'f': return 12;
-        case 'v': return 11;
-        default: return c;
-    }
-}
-
-// A narrow literal's escape: one byte, or a named character (`\u`, `\U`) in
-// UTF-8, as GCC writes it.
-static void PutEscape(Lexer *x, u32 v, bool named)
-{
-    if (named && std::IsScalarValue((i32)v)) PutUtf8(&x->text, v);
-    else x->text.push((u8)v);
-}
-
-// A string literal: its bytes (escapes decoded; not necessarily UTF-8).
-static bool ScanString(Lexer *x, u32 line, u32 col, u32 file)
-{
-    Advance(x);
-    OwnText(x);
-    while (true) {
-        if (x->pos >= x->n) return Fail(x, "unterminated string literal", line, col, file);
-        usize at = x->pos;
-        u32 c = Advance(x);
-        if (c == '"') break;
-        if (c == '\\') {
-            if (x->pos >= x->n) return Fail(x, "unterminated escape", line, col, file);
-            bool named = x->s[x->pos] == 'u' || x->s[x->pos] == 'U';
-            PutEscape(x, Escape(x), named);
+    // One character on: its code point.
+    u32 advance(Lexer *self)
+    {
+        u8 b = self->s[self->pos];
+        u32 c = b;
+        if (b < 0x80) {
+            self->pos++;
         } else {
-            x->text.append(x->s + at, x->pos - at);
+            c = self->code_at(self->pos);
+            self->pos += SeqLen(b);
         }
-    }
-    return true;
-}
-
-static void PutUnit(Lexer *x, bool *first, u32 u)
-{
-    if (!*first) x->text.push(',');
-    *first = false;
-    PutHex(&x->text, u);
-}
-
-static void PutUtf16(Lexer *x, bool *first, u32 c)
-{
-    if (c < 0x10000) {
-        PutUnit(x, first, c);
-    } else {
-        PutUnit(x, first, 0xD800 + ((c - 0x10000) >> 10));
-        PutUnit(x, first, 0xDC00 + ((c - 0x10000) & 0x3FF));
-    }
-}
-
-// `L"…"` (wchar_t), `u"…"` (char16_t, UTF-16) or `U"…"` (char32_t): the prefix
-// and the code units in hex, comma-separated (`L68,65`).
-static bool ScanWideString(Lexer *x, u8 prefix, u32 line, u32 col, u32 file)
-{
-    Advance(x);
-    OwnText(x);
-    x->text.push(prefix);
-    bool utf16 = prefix == 'u' || (prefix == 'L' && x->wchar16);
-    bool first = true;
-    while (true) {
-        if (x->pos >= x->n) return Fail(x, "unterminated string literal", line, col, file);
-        u32 c = Advance(x);
-        if (c == '"') break;
-        if (c == '\\') {
-            if (x->pos >= x->n) return Fail(x, "unterminated escape", line, col, file);
-            // `\u`/`\U` name a character (a surrogate pair in UTF-16); `\x` and
-            // octal escapes are one unit.
-            bool named = x->s[x->pos] == 'u' || x->s[x->pos] == 'U';
-            u32 v = Escape(x);
-            if (named && utf16 && std::IsScalarValue((i32)v)) PutUtf16(x, &first, v);
-            else PutUnit(x, &first, utf16 ? v & 0xFFFF : v);
-        } else if (utf16) {
-            PutUtf16(x, &first, c);
+        self->cpos++;
+        if (b == '\n') {
+            self->line++;
+            self->col = 1;
         } else {
-            PutUnit(x, &first, c);
+            self->col++;
         }
+        return c;
     }
-    return true;
-}
 
-// A SIC `"""…"""`, the `r` of a raw one read. A raw string keeps its bytes; any
-// other decodes escapes, and a newline with the indentation after it is one
-// space.
-static bool ScanTriple(Lexer *x, bool raw, u32 line, u32 col, u32 file)
-{
-    Advance(x);
-    Advance(x);
-    Advance(x);
-    OwnText(x);
-    bool pending_newline = false;
-    while (true) {
-        if (x->pos >= x->n) return Fail(x, "unterminated multiline string", line, col, file);
-        if (x->s[x->pos] == '"' && ByteAt(x, x->pos + 1) == '"' && ByteAt(x, x->pos + 2) == '"') {
-            Advance(x);
-            Advance(x);
-            Advance(x);
+    // At least two characters left.
+    bool two_left(Lexer *self)
+    {
+        return self->pos < self->n && self->pos + SeqLen(self->s[self->pos]) < self->n;
+    }
+
+    bool fail(Lexer *self, string msg, u32 line, u32 col, u32 file)
+    {
+        self->failed = true;
+        self->error = msg;
+        self->error_line = line;
+        self->error_col = col;
+        self->error_file = file;
+        return false;
+    }
+
+    // Room for twice the tokens: not inlined, so Emit stays small enough to be.
+    __attribute__((noinline)) void grow(Lexer *self)
+    {
+        usize cap = self->cap < 1024 ? 1024 : self->cap * 2;
+        u32 *d = new u32(cap * TOKEN_WORDS);
+        for (usize i = 0; i < self->count * TOKEN_WORDS; i++) d[i] = self->data[i];
+        if (self->data != NULL) del self->data;
+        self->data = d;
+        self->cap = cap;
+    }
+
+    void emit(Lexer *self, Kind kind, usize bstart, u32 cstart, u32 line, u32 col, u32 file)
+    {
+        if (self->count == self->cap) self->grow();
+        u32 *w = self->data + self->count * TOKEN_WORDS;
+        u32 head = (u32)kind | (self->pack << 8);
+        if (self->hidden) head |= F_HIDDEN;
+        if (self->has_text) head |= F_TEXT;
+        w[0] = head;
+        w[1] = (u32)bstart;
+        w[2] = self->has_text ? (u32)(self->text.size - self->tok_text) : (u32)self->pos;
+        w[3] = cstart;
+        w[4] = self->cpos;
+        w[5] = line;
+        w[6] = col;
+        w[7] = file;
+        self->count++;
+    }
+
+    // Eof: no offsets, pack or visibility, and the text "".
+    void emit_eof(Lexer *self)
+    {
+        self->has_text = true;
+        self->tok_text = self->text.size;
+        self->emit(Kind::Eof, 0, 0, self->line, self->col, self->file);
+        u32 *w = self->data + (self->count - 1) * TOKEN_WORDS;
+        w[0] = (u32)Kind::Eof | F_TEXT;
+        w[2] = 0;
+        w[4] = 0;
+    }
+
+    // The token's text goes to `text` from here.
+    void own_text(Lexer *self)
+    {
+        self->has_text = true;
+        self->tok_text = self->text.size;
+    }
+
+    void skip_space_and_comments(Lexer *self)
+    {
+        while (true) {
+            while (self->pos < self->n) {
+                u8 b = self->s[self->pos];
+                if (b == '\n') {
+                    self->line++;
+                    self->col = 0;
+                } else if (!IsSkipSpace(b)) {
+                    break;
+                }
+                self->pos++;
+                self->cpos++;
+                self->col++;
+            }
+            if (self->pos + 1 < self->n && self->s[self->pos] == '/' && self->s[self->pos + 1] == '/') {
+                while (self->pos < self->n && self->s[self->pos] != '\n') self->advance();
+                continue;
+            }
+            if (self->pos + 1 < self->n && self->s[self->pos] == '/' && self->s[self->pos + 1] == '*') {
+                self->advance();
+                self->advance();
+                while (self->two_left() && !(self->s[self->pos] == '*' && self->s[self->pos + 1] == '/')) self->advance();
+                if (self->two_left()) {
+                    self->advance();
+                    self->advance();
+                }
+                continue;
+            }
             break;
         }
-        usize at = x->pos;
-        u32 c = Advance(x);
-        if (raw) {
-            x->text.append(x->s + at, x->pos - at);
-            continue;
+    }
+
+    // ── Line markers and pragmas ────────────────────────────────────────────────
+
+    // The first index in [i, end) that is not Unicode white space.
+    usize trim_start(Lexer *self, usize i, usize end)
+    {
+        while (i < end) {
+            u32 c = self->code_at(i);
+            if (!std::IsWhiteSpace((i32)c)) break;
+            i += SeqLen(self->s[i]);
         }
-        if (c == '\n') {
-            pending_newline = true;
-            continue;
+        return i;
+    }
+
+    // The end of [i, end) without its trailing Unicode white space.
+    usize trim_end(Lexer *self, usize i, usize end)
+    {
+        while (end > i) {
+            usize k = end - 1;
+            while (k > i && (self->s[k] & 0xC0) == 0x80) k--;
+            if (!std::IsWhiteSpace((i32)self->code_at(k))) break;
+            end = k;
         }
-        if (pending_newline) {
-            if (c == ' ' || c == '\t' || c == '\r') continue;
-            if (x->text.size > x->tok_text) x->text.push(' ');
-            pending_newline = false;
+        return end;
+    }
+
+    bool has_prefix(Lexer *self, usize i, usize end, string word)
+    {
+        if (end - i < word.size) return false;
+        for (usize k = 0; k < word.size; k++) {
+            if (self->s[i + k] != (u8)word[k]) return false;
         }
-        if (c == '\\') {
-            if (x->pos >= x->n) return Fail(x, "unterminated escape", line, col, file);
-            bool named = x->s[x->pos] == 'u' || x->s[x->pos] == 'U';
-            PutEscape(x, Escape(x), named);
+        return true;
+    }
+
+    bool is(Lexer *self, usize i, usize end, string word)
+    {
+        return end - i == word.size && self->has_prefix(i, end, word);
+    }
+
+    // A `#pragma pack` level: Rust's `u8` parse (an optional `+`, digits, at most
+    // 255), a power of two; -1 when it is not one.
+    i32 pack_number(Lexer *self, usize i, usize end)
+    {
+        if (i < end && self->s[i] == '+') i++;
+        if (i == end) return -1;
+        u32 v = 0;
+        for (usize k = i; k < end; k++) {
+            if (!std::IsDigit(self->s[k])) return -1;
+            v = v * 10 + (self->s[k] - '0');
+            if (v > 255) return -1;
+        }
+        if (v == 0 || (v & (v - 1)) != 0) return -1;
+        return (i32)v;
+    }
+
+    // `#pragma pack(…)`: `()`, `(n)`, `(push[, id][, n])`, `(pop[, id])`, between
+    // `a` and `end` (the `)`). An identifier names a pushed level; none of the code
+    // sic takes uses that, and it is read like the plain form. Anything else (`show`)
+    // changes nothing.
+    void pragma_pack(Lexer *self, usize a, usize end)
+    {
+        bool first = true;
+        bool push = false;
+        usize i = a;
+        while (i <= end) {
+            usize j = i;
+            while (j < end && self->s[j] != ',') j++;
+            usize ws = self->trim_start(i, j);
+            usize we = self->trim_end(ws, j);
+            i = j + 1;
+            if (ws == we) continue;
+            if (first) {
+                first = false;
+                if (self->is(ws, we, "push")) {
+                    self->pack_stack.add((i32)self->pack);
+                    push = true;
+                } else if (self->is(ws, we, "pop")) {
+                    self->pack = 0;
+                    if (self->pack_stack.size > 0) self->pack = (u32)self->pack_stack.pop();
+                    return;
+                } else {
+                    i32 n = self->pack_number(ws, we);
+                    if (n > 0) self->pack = (u32)n;
+                    return;
+                }
+            } else if (push) {
+                i32 n = self->pack_number(ws, we);
+                if (n > 0) {
+                    self->pack = (u32)n;
+                    return;
+                }
+            }
+        }
+        if (first) self->pack = 0;
+    }
+
+    void pragma(Lexer *self, usize at, usize end)
+    {
+        usize r = self->trim_start(at, end);
+        if (self->has_prefix(r, end, "pack")) {
+            usize a = self->trim_start(r + 4, end);
+            if (a < end && self->s[a] == '(') {
+                usize close = a + 1;
+                while (close < end && self->s[close] != ')') close++;
+                self->pragma_pack(a + 1, close);
+            }
+        }
+        if (self->has_prefix(r, end, "GCC")) {
+            usize v = self->trim_start(r + 3, end);
+            if (self->has_prefix(v, end, "visibility")) {
+                v = self->trim_start(v + 10, end);
+                if (self->has_prefix(v, end, "pop")) {
+                    if (self->visibility.size > 0) self->visibility.pop();
+                } else if (self->has_prefix(v, end, "push")) {
+                    usize k = self->trim_start(v + 4, end);
+                    if (k < end && self->s[k] == '(') {
+                        usize close = k + 1;
+                        while (close < end && self->s[close] != ')') close++;
+                        usize ws = self->trim_start(k + 1, close);
+                        usize we = self->trim_end(ws, close);
+                        bool hidden = self->is(ws, we, "hidden") || self->is(ws, we, "internal");
+                        self->visibility.add(hidden ? 1 : 0);
+                    }
+                }
+                usize depth = self->visibility.size;
+                self->hidden = depth > 0 && self->visibility[depth - 1] != 0;
+            }
+        }
+    }
+
+    // Whether [i, end) has the white-space separated word `3`.
+    bool has_flag_3(Lexer *self, usize i, usize end)
+    {
+        while (true) {
+            i = self->trim_start(i, end);
+            if (i >= end) return false;
+            usize j = i;
+            while (j < end && !std::IsWhiteSpace((i32)self->code_at(j))) j += SeqLen(self->s[j]);
+            if (j - i == 1 && self->s[i] == '3') return true;
+            i = j;
+        }
+    }
+
+    // A line marker, `# 42 "foo.c" 1`: the line after it is line 42 of foo.c. Or a
+    // directive the preprocessor left: `#pragma pack` and `#pragma GCC visibility`
+    // are read (they lay out and mark what follows); the rest is skipped.
+    void line_marker(Lexer *self)
+    {
+        usize eol = self->pos;
+        while (eol < self->n && self->s[eol] != '\n') eol++;
+        usize d = self->trim_start(self->pos + 1, eol);
+        if (self->has_prefix(d, eol, "pragma")) self->pragma(d + 6, eol);
+
+        self->advance();
+        while (self->pos < self->n && self->s[self->pos] == ' ') self->advance();
+        u32 target = self->line;
+        if (self->pos < self->n && std::IsDigit(self->s[self->pos])) {
+            u64 v = 0;
+            bool ok = true;
+            while (self->pos < self->n && std::IsDigit(self->s[self->pos])) {
+                u32 c = self->advance();
+                v = v * 10 + (c - '0');
+                if (v > 0xFFFFFFFF) {
+                    ok = false;
+                    v = 0;
+                }
+            }
+            if (ok) target = (u32)v;
+        }
+        while (self->pos < self->n && self->s[self->pos] == ' ') self->advance();
+        if (self->pos < self->n && self->s[self->pos] == '"') {
+            self->advance();
+            usize ns = self->pos;
+            while (self->pos < self->n && self->s[self->pos] != '"' && self->s[self->pos] != '\n')
+                self->advance();
+            usize ne = self->pos;
+            if (self->pos < self->n && self->s[self->pos] == '"') self->advance();
+            usize len = ne - ns;
+            if (self->has_flag_3(self->pos, eol)) {
+                self->system.append(self->s + ns, len);
+                self->system.push('\n');
+            }
+            bool same = self->file != 0 && self->file_len == len;
+            for (usize k = 0; same && k < len; k++)
+                same = self->files.data[self->file_at + k] == self->s[ns + k];
+            if (!same) {
+                self->file_at = self->files.size;
+                self->file_len = len;
+                self->files.append(self->s + ns, len);
+                self->files.push('\n');
+                self->nfiles++;
+                self->file = self->nfiles;
+            }
+        }
+        while (self->pos < self->n && self->s[self->pos] != '\n') self->advance();
+        if (self->pos < self->n) self->advance();
+        self->line = target;
+        self->col = 1;
+    }
+
+    // What follows `pos` past spaces and tabs.
+    u8 next_non_blank(Lexer *self)
+    {
+        usize i = self->pos;
+        while (i < self->n && (self->s[i] == ' ' || self->s[i] == '\t')) i++;
+        return self->byte_at(i);
+    }
+
+    Kind scan_ident(Lexer *self, usize start)
+    {
+        while (self->pos < self->n) {
+            // A run of ASCII on at once; a character past it one at a time.
+            usize i = self->pos;
+            while (i < self->n && (std::IsAlnum(self->s[i]) || self->s[i] == '_')) i++;
+            u32 k = (u32)(i - self->pos);
+            self->pos = i;
+            self->cpos += k;
+            self->col += k;
+            if (i >= self->n || self->s[i] < 0x80 || !IsIdentCodePoint(self->code_at(i), false))
+                break;
+            self->advance();
+        }
+        string w = self->src[start:self->pos];
+        usize len = self->pos - start;
+        u8 w0 = self->s[start];
+        bool sic = self->lang == LANG_SIC;
+        // Before C23 these are ordinary identifiers in C (`<stdbool.h>` makes macros
+        // of some; Linux has its own `true`/`false` enumerators).
+        if (!sic && !self->c23 && len >= 4 && len <= 13
+            && (w == "bool" || w == "true" || w == "false" || w == "nullptr" || w == "alignas"
+                || w == "thread_local" || w == "static_assert")) {
+            return Kind::Ident;
+        }
+        // `true`/`false`: `bool` in SIC, the integers 1 and 0 in C.
+        if ((len == 4 && w0 == 't' && w == "true") || (len == 5 && w0 == 'f' && w == "false")) {
+            self->own_text();
+            self->text.push(len == 4 ? '1' : '0');
+            return sic ? Kind::BoolLit : Kind::IntLit;
+        }
+        // Every keyword is 2 to 20 bytes and starts with a lowercase letter, `_`,
+        // or (SIC's `Task` and `Fn`) `T` or `F`.
+        if (len < 2 || len > 20 || !((w0 >= 'a' && w0 <= 'z') || w0 == '_' || w0 == 'T' || w0 == 'F'))
+            return Kind::Ident;
+        i32 k = 0;
+        if (sic) k = g_sic_words[w];
+        if (k == 0) k = g_c_words[w];
+        if (k == 0) return Kind::Ident;
+        Kind kind = (Kind)(k - 1);
+        if (kind == Kind::TypeName) {
+            // `list`/`set` are types only where a type goes: before `<`, `*` or a
+            // name; `Fn`/`weak` only before `<`. Elsewhere they are names.
+            if (w == "list" || w == "set") {
+                u8 c = self->next_non_blank();
+                if (!(c == '<' || c == '*' || std::IsAlpha(c) || c == '_')) return Kind::Ident;
+            } else if (w == "Fn" || w == "weak") {
+                if (self->next_non_blank() != '<') return Kind::Ident;
+            }
+        }
+        return kind;
+    }
+
+    // ── Numbers ─────────────────────────────────────────────────────────────────
+
+    Kind scan_number(Lexer *self)
+    {
+        bool is_float = false;
+        u8 c = self->byte_at(self->pos);
+        u8 c2 = self->byte_at(self->pos + 1);
+        if (c == '0' && (c2 == 'x' || c2 == 'X')) {
+            self->advance();
+            self->advance();
+            while (self->pos < self->n && std::IsHexDigit(self->s[self->pos])) self->advance();
+            // A hex float: `.hexdigits` and a binary exponent (`0x1p64`, `0x1.8p-3`).
+            if (self->byte_at(self->pos) == '.' && self->pos < self->n) {
+                is_float = true;
+                self->advance();
+                while (self->pos < self->n && std::IsHexDigit(self->s[self->pos])) self->advance();
+            }
+            if (self->pos < self->n && (self->s[self->pos] == 'p' || self->s[self->pos] == 'P')) {
+                is_float = true;
+                self->advance();
+                if (self->pos < self->n && (self->s[self->pos] == '+' || self->s[self->pos] == '-'))
+                    self->advance();
+                while (self->pos < self->n && std::IsDigit(self->s[self->pos])) self->advance();
+            }
+        } else if (c == '0' && (c2 == 'b' || c2 == 'B')) {
+            self->advance();
+            self->advance();
+            while (self->pos < self->n && (self->s[self->pos] == '0' || self->s[self->pos] == '1'))
+                self->advance();
         } else {
-            x->text.append(x->s + at, x->pos - at);
+            while (self->pos < self->n && std::IsDigit(self->s[self->pos])) self->advance();
+            if (self->pos < self->n && self->s[self->pos] == '.') {
+                is_float = true;
+                self->advance();
+                while (self->pos < self->n && std::IsDigit(self->s[self->pos])) self->advance();
+            }
+            if (self->pos < self->n && (self->s[self->pos] == 'e' || self->s[self->pos] == 'E')) {
+                is_float = true;
+                self->advance();
+                if (self->pos < self->n && (self->s[self->pos] == '+' || self->s[self->pos] == '-'))
+                    self->advance();
+                while (self->pos < self->n && std::IsDigit(self->s[self->pos])) self->advance();
+            }
+        }
+        // Suffixes: u, l, f and their mixes; `f`/`F` may carry a C23 `_FloatN` width
+        // (`1.0f128`); one GNU imaginary `i`/`j` (`1.0fi`, `2i`) unless a name goes on.
+        bool imaginary = false;
+        while (self->pos < self->n) {
+            u8 s = self->s[self->pos];
+            bool suffix = s == 'u' || s == 'U' || s == 'l' || s == 'L' || s == 'f' || s == 'F';
+            bool imag = s == 'i' || s == 'j' || s == 'I' || s == 'J';
+            if (!suffix) {
+                if (imaginary || !imag) break;
+                u8 nx = self->byte_at(self->pos + 1);
+                bool more = std::IsAlnum(nx)
+                    && !(nx == 'f' || nx == 'F' || nx == 'l' || nx == 'L' || nx == 'u' || nx == 'U');
+                if (more) break;
+                imaginary = true;
+            }
+            self->advance();
+            if (s == 'f' || s == 'F') {
+                is_float = true;
+                while (self->pos < self->n && std::IsDigit(self->s[self->pos])) self->advance();
+            }
+        }
+        return is_float ? Kind::FloatLit : Kind::IntLit;
+    }
+
+    // ── Strings and characters ──────────────────────────────────────────────────
+
+    // An escape's value, the `\` read: one character, octal (1-3 digits), `\u`/`\U`
+    // (4/8 hex digits) or `\x` (any number of hex digits, wrapping).
+    u32 escape(Lexer *self)
+    {
+        u32 c = self->advance();
+        if (c >= '0' && c <= '7') {
+            u32 v = c - '0';
+            i32 count = 1;
+            while (count < 3 && self->pos < self->n && self->s[self->pos] >= '0' && self->s[self->pos] <= '7') {
+                v = v * 8 + (self->s[self->pos] - '0');
+                self->advance();
+                count++;
+            }
+            return v;
+        }
+        if (c == 'u' || c == 'U') {
+            u32 v = 0;
+            i32 digits = c == 'u' ? 4 : 8;
+            for (i32 k = 0; k < digits && self->pos < self->n && std::IsHexDigit(self->s[self->pos]); k++) {
+                v = v * 16 + (u32)std::HexDigitValue(self->s[self->pos]);
+                self->advance();
+            }
+            return v;
+        }
+        if (c == 'x' || c == 'X') {
+            u32 v = 0;
+            while (self->pos < self->n && std::IsHexDigit(self->s[self->pos])) {
+                v = v * 16 + (u32)std::HexDigitValue(self->s[self->pos]);
+                self->advance();
+            }
+            return v;
+        }
+        switch (c) {
+            case 'n': return '\n';
+            case 't': return '\t';
+            case 'r': return '\r';
+            case 'a': return 7;
+            case 'b': return 8;
+            case 'f': return 12;
+            case 'v': return 11;
+            default: return c;
         }
     }
-    return true;
-}
 
-// A character constant: its value in decimal, after the prefix of a prefixed
-// one (`L'x'`, `u'x'`, `U'x'`: `u120`) for the parser to type it.
-static bool ScanChar(Lexer *x, u8 prefix, u32 line, u32 col, u32 file)
-{
-    Advance(x);
-    if (x->pos >= x->n) return Fail(x, "unterminated char literal", line, col, file);
-    u32 c = Advance(x);
-    u32 v = c;
-    if (c == '\\') {
-        if (x->pos >= x->n) return Fail(x, "unterminated escape", line, col, file);
-        v = Escape(x);
+    // A narrow literal's escape: one byte, or a named character (`\u`, `\U`) in
+    // UTF-8, as GCC writes it.
+    void put_escape(Lexer *self, u32 v, bool named)
+    {
+        if (named && std::IsScalarValue((i32)v)) PutUtf8(&self->text, v);
+        else self->text.push((u8)v);
     }
-    if (x->pos < x->n && x->s[x->pos] == '\'') Advance(x);
-    OwnText(x);
-    if (prefix != 0) x->text.push(prefix);
-    PutDecimal(&x->text, v);
-    return true;
-}
 
-// ── Operators ───────────────────────────────────────────────────────────────
+    // A string literal: its bytes (escapes decoded; not necessarily UTF-8).
+    bool scan_string(Lexer *self, u32 line, u32 col, u32 file)
+    {
+        self->advance();
+        self->own_text();
+        while (true) {
+            if (self->pos >= self->n)
+                return self->fail("unterminated string literal", line, col, file);
+            usize at = self->pos;
+            u32 c = self->advance();
+            if (c == '"') break;
+            if (c == '\\') {
+                if (self->pos >= self->n) return self->fail("unterminated escape", line, col, file);
+                bool named = self->s[self->pos] == 'u' || self->s[self->pos] == 'U';
+                self->put_escape(self->escape(), named);
+            } else {
+                self->text.append(self->s + at, self->pos - at);
+            }
+        }
+        return true;
+    }
 
-static Kind ScanPunct(Lexer *x)
-{
-    u32 c = Advance(x);
-    u8 p2 = ByteAt(x, x->pos);
-    u8 p3 = ByteAt(x, x->pos + 1);
-    bool sic = x->lang == LANG_SIC;
-    if (c >= 0x80) {
-        OwnText(x);
+    void put_unit(Lexer *self, bool *first, u32 u)
+    {
+        if (!*first) self->text.push(',');
+        *first = false;
+        PutHex(&self->text, u);
+    }
+
+    void put_utf16(Lexer *self, bool *first, u32 c)
+    {
+        if (c < 0x10000) {
+            self->put_unit(first, c);
+        } else {
+            self->put_unit(first, 0xD800 + ((c - 0x10000) >> 10));
+            self->put_unit(first, 0xDC00 + ((c - 0x10000) & 0x3FF));
+        }
+    }
+
+    // `L"…"` (wchar_t), `u"…"` (char16_t, UTF-16) or `U"…"` (char32_t): the prefix
+    // and the code units in hex, comma-separated (`L68,65`).
+    bool scan_wide_string(Lexer *self, u8 prefix, u32 line, u32 col, u32 file)
+    {
+        self->advance();
+        self->own_text();
+        self->text.push(prefix);
+        bool utf16 = prefix == 'u' || (prefix == 'L' && self->wchar16);
+        bool first = true;
+        while (true) {
+            if (self->pos >= self->n)
+                return self->fail("unterminated string literal", line, col, file);
+            u32 c = self->advance();
+            if (c == '"') break;
+            if (c == '\\') {
+                if (self->pos >= self->n) return self->fail("unterminated escape", line, col, file);
+                // `\u`/`\U` name a character (a surrogate pair in UTF-16); `\x` and
+                // octal escapes are one unit.
+                bool named = self->s[self->pos] == 'u' || self->s[self->pos] == 'U';
+                u32 v = self->escape();
+                if (named && utf16 && std::IsScalarValue((i32)v)) self->put_utf16(&first, v);
+                else self->put_unit(&first, utf16 ? v & 0xFFFF : v);
+            } else if (utf16) {
+                self->put_utf16(&first, c);
+            } else {
+                self->put_unit(&first, c);
+            }
+        }
+        return true;
+    }
+
+    // A SIC `"""…"""`, the `r` of a raw one read. A raw string keeps its bytes; any
+    // other decodes escapes, and a newline with the indentation after it is one
+    // space.
+    bool scan_triple(Lexer *self, bool raw, u32 line, u32 col, u32 file)
+    {
+        self->advance();
+        self->advance();
+        self->advance();
+        self->own_text();
+        bool pending_newline = false;
+        while (true) {
+            if (self->pos >= self->n)
+                return self->fail("unterminated multiline string", line, col, file);
+            if (self->s[self->pos] == '"' && self->byte_at(self->pos + 1) == '"' && self->byte_at(self->pos + 2) == '"') {
+                self->advance();
+                self->advance();
+                self->advance();
+                break;
+            }
+            usize at = self->pos;
+            u32 c = self->advance();
+            if (raw) {
+                self->text.append(self->s + at, self->pos - at);
+                continue;
+            }
+            if (c == '\n') {
+                pending_newline = true;
+                continue;
+            }
+            if (pending_newline) {
+                if (c == ' ' || c == '\t' || c == '\r') continue;
+                if (self->text.size > self->tok_text) self->text.push(' ');
+                pending_newline = false;
+            }
+            if (c == '\\') {
+                if (self->pos >= self->n) return self->fail("unterminated escape", line, col, file);
+                bool named = self->s[self->pos] == 'u' || self->s[self->pos] == 'U';
+                self->put_escape(self->escape(), named);
+            } else {
+                self->text.append(self->s + at, self->pos - at);
+            }
+        }
+        return true;
+    }
+
+    // A character constant: its value in decimal, after the prefix of a prefixed
+    // one (`L'x'`, `u'x'`, `U'x'`: `u120`) for the parser to type it.
+    bool scan_char(Lexer *self, u8 prefix, u32 line, u32 col, u32 file)
+    {
+        self->advance();
+        if (self->pos >= self->n) return self->fail("unterminated char literal", line, col, file);
+        u32 c = self->advance();
+        u32 v = c;
+        if (c == '\\') {
+            if (self->pos >= self->n) return self->fail("unterminated escape", line, col, file);
+            v = self->escape();
+        }
+        if (self->pos < self->n && self->s[self->pos] == '\'') self->advance();
+        self->own_text();
+        if (prefix != 0) self->text.push(prefix);
+        PutDecimal(&self->text, v);
+        return true;
+    }
+
+    // ── Operators ───────────────────────────────────────────────────────────────
+
+    Kind scan_punct(Lexer *self)
+    {
+        u32 c = self->advance();
+        u8 p2 = self->byte_at(self->pos);
+        u8 p3 = self->byte_at(self->pos + 1);
+        bool sic = self->lang == LANG_SIC;
+        if (c >= 0x80) {
+            self->own_text();
+            return Kind::Unknown;
+        }
+        switch (c) {
+            case '<':
+                if (sic && p2 == '<' && p3 == '<') {
+                    self->advance();
+                    self->advance();
+                    return Kind::RotL;
+                }
+                if (sic && p2 == '>') { self->advance(); return Kind::Swap; }
+                if (p2 == '<' && p3 == '=') {
+                    self->advance();
+                    self->advance();
+                    return Kind::ShlAssign;
+                }
+                if (p2 == '<') { self->advance(); return Kind::Shl; }
+                if (p2 == '=') { self->advance(); return Kind::LtEq; }
+                return Kind::Lt;
+            case '>':
+                if (sic && p2 == '>' && p3 == '>') {
+                    self->advance();
+                    self->advance();
+                    return Kind::RotR;
+                }
+                if (p2 == '>' && p3 == '=') {
+                    self->advance();
+                    self->advance();
+                    return Kind::ShrAssign;
+                }
+                if (p2 == '>') { self->advance(); return Kind::Shr; }
+                if (p2 == '=') { self->advance(); return Kind::GtEq; }
+                return Kind::Gt;
+            case '+':
+                if (p2 == '+') { self->advance(); return Kind::PlusPlus; }
+                if (p2 == '=') { self->advance(); return Kind::PlusAssign; }
+                return Kind::Plus;
+            case '-':
+                if (p2 == '-') { self->advance(); return Kind::MinusMinus; }
+                if (p2 == '=') { self->advance(); return Kind::MinusAssign; }
+                if (p2 == '>') { self->advance(); return Kind::Arrow; }
+                return Kind::Minus;
+            case '*':
+                if (p2 == '=') { self->advance(); return Kind::StarAssign; }
+                return Kind::Star;
+            case '/':
+                if (p2 == '=') { self->advance(); return Kind::SlashAssign; }
+                return Kind::Slash;
+            case '%':
+                if (p2 == '=') { self->advance(); return Kind::PercentAssign; }
+                return Kind::Percent;
+            case '&':
+                if (p2 == '=') { self->advance(); return Kind::AndAssign; }
+                if (p2 == '&') { self->advance(); return Kind::AmpAmp; }
+                return Kind::Amp;
+            case '|':
+                if (p2 == '=') { self->advance(); return Kind::OrAssign; }
+                if (p2 == '|') { self->advance(); return Kind::PipePipe; }
+                return Kind::Pipe;
+            case '^':
+                if (p2 == '=') { self->advance(); return Kind::XorAssign; }
+                return Kind::Caret;
+            case '=':
+                if (p2 == '=') { self->advance(); return Kind::EqEq; }
+                // SIC's lambda expression-body arrow `[](x) => expr`.
+                if (p2 == '>') { self->advance(); return Kind::FatArrow; }
+                return Kind::Eq;
+            case '!':
+                if (p2 == '=') { self->advance(); return Kind::BangEq; }
+                return Kind::Bang;
+            case '.':
+                if (p2 == '.' && p3 == '.') {
+                    self->advance();
+                    self->advance();
+                    return Kind::Ellipsis;
+                }
+                return Kind::Dot;
+            case ':':
+                if (sic && p2 == ':') { self->advance(); return Kind::ColonColon; }
+                return Kind::Colon;
+            case '~': return Kind::Tilde;
+            case '?': return Kind::Question;
+            case '@': return Kind::At;
+            case '$':
+                if (sic) return Kind::Dollar;
+                break;
+            case ';': return Kind::Semi;
+            case ',': return Kind::Comma;
+            case '(': return Kind::LParen;
+            case ')': return Kind::RParen;
+            case '{': return Kind::LBrace;
+            case '}': return Kind::RBrace;
+            case '[': return Kind::LBracket;
+            case ']': return Kind::RBracket;
+        }
+        self->own_text();
         return Kind::Unknown;
     }
-    switch (c) {
-        case '<':
-            if (sic && p2 == '<' && p3 == '<') { Advance(x); Advance(x); return Kind::RotL; }
-            if (sic && p2 == '>') { Advance(x); return Kind::Swap; }
-            if (p2 == '<' && p3 == '=') { Advance(x); Advance(x); return Kind::ShlAssign; }
-            if (p2 == '<') { Advance(x); return Kind::Shl; }
-            if (p2 == '=') { Advance(x); return Kind::LtEq; }
-            return Kind::Lt;
-        case '>':
-            if (sic && p2 == '>' && p3 == '>') { Advance(x); Advance(x); return Kind::RotR; }
-            if (p2 == '>' && p3 == '=') { Advance(x); Advance(x); return Kind::ShrAssign; }
-            if (p2 == '>') { Advance(x); return Kind::Shr; }
-            if (p2 == '=') { Advance(x); return Kind::GtEq; }
-            return Kind::Gt;
-        case '+':
-            if (p2 == '+') { Advance(x); return Kind::PlusPlus; }
-            if (p2 == '=') { Advance(x); return Kind::PlusAssign; }
-            return Kind::Plus;
-        case '-':
-            if (p2 == '-') { Advance(x); return Kind::MinusMinus; }
-            if (p2 == '=') { Advance(x); return Kind::MinusAssign; }
-            if (p2 == '>') { Advance(x); return Kind::Arrow; }
-            return Kind::Minus;
-        case '*':
-            if (p2 == '=') { Advance(x); return Kind::StarAssign; }
-            return Kind::Star;
-        case '/':
-            if (p2 == '=') { Advance(x); return Kind::SlashAssign; }
-            return Kind::Slash;
-        case '%':
-            if (p2 == '=') { Advance(x); return Kind::PercentAssign; }
-            return Kind::Percent;
-        case '&':
-            if (p2 == '=') { Advance(x); return Kind::AndAssign; }
-            if (p2 == '&') { Advance(x); return Kind::AmpAmp; }
-            return Kind::Amp;
-        case '|':
-            if (p2 == '=') { Advance(x); return Kind::OrAssign; }
-            if (p2 == '|') { Advance(x); return Kind::PipePipe; }
-            return Kind::Pipe;
-        case '^':
-            if (p2 == '=') { Advance(x); return Kind::XorAssign; }
-            return Kind::Caret;
-        case '=':
-            if (p2 == '=') { Advance(x); return Kind::EqEq; }
-            // SIC's lambda expression-body arrow `[](x) => expr`.
-            if (p2 == '>') { Advance(x); return Kind::FatArrow; }
-            return Kind::Eq;
-        case '!':
-            if (p2 == '=') { Advance(x); return Kind::BangEq; }
-            return Kind::Bang;
-        case '.':
-            if (p2 == '.' && p3 == '.') { Advance(x); Advance(x); return Kind::Ellipsis; }
-            return Kind::Dot;
-        case ':':
-            if (sic && p2 == ':') { Advance(x); return Kind::ColonColon; }
-            return Kind::Colon;
-        case '~': return Kind::Tilde;
-        case '?': return Kind::Question;
-        case '@': return Kind::At;
-        case '$':
-            if (sic) return Kind::Dollar;
-            break;
-        case ';': return Kind::Semi;
-        case ',': return Kind::Comma;
-        case '(': return Kind::LParen;
-        case ')': return Kind::RParen;
-        case '{': return Kind::LBrace;
-        case '}': return Kind::RBrace;
-        case '[': return Kind::LBracket;
-        case ']': return Kind::RBracket;
+
+    // ── The token loop ──────────────────────────────────────────────────────────
+
+    bool next_token(Lexer *self)
+    {
+        usize bstart = self->pos;
+        u32 cstart = self->cpos;
+        u32 line = self->line;
+        u32 col = self->col;
+        u32 file = self->file;
+        self->has_text = false;
+        u8 c = self->s[self->pos];
+        u8 n1 = self->byte_at(self->pos + 1);
+        bool sic = self->lang == LANG_SIC;
+        Kind kind = Kind::Unknown;
+        bool ok = true;
+
+        if ((c == 'L' || c == 'u' || c == 'U') && n1 == '"') {
+            self->advance();
+            ok = self->scan_wide_string(c, line, col, file);
+            kind = Kind::WideStringLit;
+        } else if ((c == 'L' || c == 'u' || c == 'U') && n1 == '\'') {
+            self->advance();
+            ok = self->scan_char(c, line, col, file);
+            kind = Kind::CharLit;
+        } else if (c == 'u' && n1 == '8' && self->byte_at(self->pos + 2) == '"') {
+            self->advance();
+            self->advance();
+            ok = self->scan_string(line, col, file);
+            kind = Kind::StringLit;
+        } else if (sic && c == 'r' && n1 == '"' && self->byte_at(self->pos + 2) == '"'
+            && self->byte_at(self->pos + 3) == '"') {
+            self->advance();
+            ok = self->scan_triple(true, line, col, file);
+            kind = Kind::StringLit;
+        } else if (c < 0x80 ? std::IsAlpha(c) || c == '_' : IsIdentCodePoint(self->code_at(self->pos), true)) {
+            kind = self->scan_ident(bstart);
+        } else if (std::IsDigit(c) || (c == '.' && std::IsDigit(n1))) {
+            kind = self->scan_number();
+        } else if (sic && c == '"' && n1 == '"' && self->byte_at(self->pos + 2) == '"') {
+            ok = self->scan_triple(false, line, col, file);
+            kind = Kind::StringLit;
+        } else if (c == '"') {
+            ok = self->scan_string(line, col, file);
+            kind = Kind::StringLit;
+        } else if (c == '\'') {
+            ok = self->scan_char(0, line, col, file);
+            kind = Kind::CharLit;
+        } else {
+            kind = self->scan_punct();
+        }
+        if (!ok) return false;
+        self->emit(kind, bstart, cstart, line, col, file);
+        return true;
     }
-    OwnText(x);
-    return Kind::Unknown;
-}
-
-// ── The token loop ──────────────────────────────────────────────────────────
-
-static bool NextToken(Lexer *x)
-{
-    usize bstart = x->pos;
-    u32 cstart = x->cpos;
-    u32 line = x->line;
-    u32 col = x->col;
-    u32 file = x->file;
-    x->has_text = false;
-    u8 c = x->s[x->pos];
-    u8 n1 = ByteAt(x, x->pos + 1);
-    bool sic = x->lang == LANG_SIC;
-    Kind kind = Kind::Unknown;
-    bool ok = true;
-
-    if ((c == 'L' || c == 'u' || c == 'U') && n1 == '"') {
-        Advance(x);
-        ok = ScanWideString(x, c, line, col, file);
-        kind = Kind::WideStringLit;
-    } else if ((c == 'L' || c == 'u' || c == 'U') && n1 == '\'') {
-        Advance(x);
-        ok = ScanChar(x, c, line, col, file);
-        kind = Kind::CharLit;
-    } else if (c == 'u' && n1 == '8' && ByteAt(x, x->pos + 2) == '"') {
-        Advance(x);
-        Advance(x);
-        ok = ScanString(x, line, col, file);
-        kind = Kind::StringLit;
-    } else if (sic && c == 'r' && n1 == '"' && ByteAt(x, x->pos + 2) == '"'
-        && ByteAt(x, x->pos + 3) == '"') {
-        Advance(x);
-        ok = ScanTriple(x, true, line, col, file);
-        kind = Kind::StringLit;
-    } else if (c < 0x80 ? std::IsAlpha(c) || c == '_' : IsIdentCodePoint(CodeAt(x, x->pos), true)) {
-        kind = ScanIdent(x, bstart);
-    } else if (std::IsDigit(c) || (c == '.' && std::IsDigit(n1))) {
-        kind = ScanNumber(x);
-    } else if (sic && c == '"' && n1 == '"' && ByteAt(x, x->pos + 2) == '"') {
-        ok = ScanTriple(x, false, line, col, file);
-        kind = Kind::StringLit;
-    } else if (c == '"') {
-        ok = ScanString(x, line, col, file);
-        kind = Kind::StringLit;
-    } else if (c == '\'') {
-        ok = ScanChar(x, 0, line, col, file);
-        kind = Kind::CharLit;
-    } else {
-        kind = ScanPunct(x);
-    }
-    if (!ok) return false;
-    Emit(x, kind, bstart, cstart, line, col, file);
-    return true;
 }
 
 // The tokens of `src`, a whole preprocessed unit: `lang` is LANG_C or LANG_SIC,
@@ -1095,19 +1128,19 @@ Tokens Lex(string src, i32 lang, bool c23, bool wchar16)
     x.c23 = c23;
     x.wchar16 = wchar16;
     while (true) {
-        SkipSpaceAndComments(&x);
+        x.skip_space_and_comments();
         if (x.pos >= x.n) {
             // Eof: no offsets, pack or visibility; its text is "".
             x.has_text = true;
             x.tok_text = x.text.size;
-            EmitEof(&x);
+            x.emit_eof();
             break;
         }
         if (x.s[x.pos] == '#') {
-            LineMarker(&x);
+            x.line_marker();
             continue;
         }
-        if (!NextToken(&x)) break;
+        if (!x.next_token()) break;
     }
     Tokens t;
     t.count = x.count;
