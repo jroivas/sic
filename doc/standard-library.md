@@ -300,6 +300,24 @@ f64 r = std::math::Hypot(3.0, 4.0);                 // 5
 f64 one = std::math::Sin(std::math::Pi / 2.0);
 ```
 
+## Characters
+
+`std::IsDigit(c)` and the rest classify a character given as an `i32`: a byte
+(as indexing a `string` gives it) or a code point.
+
+| Function | True for |
+|---|---|
+| `IsDigit`, `IsHexDigit` | `0-9`; and `a-f`, `A-F` |
+| `IsAlpha`, `IsUpper`, `IsLower`, `IsAlnum` | ASCII letters, by case, or with digits |
+| `IsSpace`, `IsBlank` | `' '`, `\t`, `\n`, `\v`, `\f`, `\r`; `' '` and `\t` |
+| `IsPunct`, `IsPrint`, `IsGraph`, `IsCntrl` | as C's `ispunct`, `isprint`, `isgraph`, `iscntrl` |
+| `IsWhiteSpace` | Unicode's White_Space: IsSpace's and U+0085, U+00A0, U+2000–U+200A, U+3000 … |
+| `IsScalarValue` | a code point UTF-8 can encode: up to U+10FFFF, not a surrogate |
+
+The ASCII classes are C's in the "C" locale, so nothing outside ASCII is in
+them. `ToUpper(c)` / `ToLower(c)` change the case of an ASCII letter, and
+`HexDigitValue(c)` is a hex digit's value (0–15), or -1.
+
 ## Random numbers
 
 `std::random` has four generators. Each factory returns an `Option` of its
