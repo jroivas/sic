@@ -200,6 +200,9 @@ pub struct StructMethod {
     pub body: Vec<Stmt>,
     /// `async` (sic.md §"Async"): a plain method only.
     pub is_async: bool,
+    /// `__attribute__((noinline))` / `((always_inline))` on a plain method.
+    pub noinline: bool,
+    pub always_inline: bool,
     pub span: Span,
 }
 

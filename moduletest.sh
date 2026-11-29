@@ -1660,16 +1660,25 @@ EOF
     cd ..
 fi
 
-# ── a folder module keeps its files' `noinline` (the attribute was dropped when
-# the files became one unit) ──
+# ── `noinline` holds in a folder module (the attribute was dropped when the files
+# became one unit), on an exported function (renamed `<module>_g` first), in a
+# namespace (`ns__g`) and on a struct method ──
 mkdir -p noinl/ni && cd noinl
+body='{ int s = 0; for (int i = 0; i < x; i++) s += i * x; return s; }'
 printf 'module ni;\nstatic int g(int x) __attribute__((noinline));\n' > ni/ni.sic
-printf 'static int g(int x) { int s = 0; for (int i = 0; i < x; i++) s += i * x; return s; }\n' >> ni/ni.sic
-printf 'int F(int y) { return g(y) + g(y + 1); }\n' >> ni/ni.sic
-if "$SIC" -O2 --emit-module ni 2>err && nm ni/libni.a | grep -q ' t g$'; then
-    ok "module-noinline"
+printf 'static int g(int x) %s\n' "$body" >> ni/ni.sic
+printf '__attribute__((noinline)) int pub(int x) %s\n' "$body" >> ni/ni.sic
+printf 'namespace ns {\n    __attribute__((noinline)) int h(int x) %s\n}\n' "$body" >> ni/ni.sic
+printf 'struct L {\n    int n;\n    __attribute__((noinline)) int m(L *self, int x) %s\n}\n' "$body" >> ni/ni.sic
+printf 'int F(int y) { L l; return g(y) + g(y + 1) + pub(y) + pub(y + 1) + ns::h(y) + ns::h(y + 1) + l.m(y) + l.m(y + 1); }\n' >> ni/ni.sic
+if "$SIC" -O2 --emit-module ni 2>err; then
+    # The functions ni_F still calls, by relocation (a static one's may be against
+    # its section, `.text.g`).
+    calls="$(objdump -dr ni/libni.a | awk '/<ni_F>:/{p=1} p&&/^$/{exit} p' | awk '/R_X86_64_PLT32/{print $3}' \
+        | sed -E 's/^\.text\.//; s/-0x[0-9a-f]+$//' | sort -u | tr '\n' ' ')"
+    if [ "$calls" = "g ni_L__m ni_ns__h ni_pub " ]; then ok "module-noinline"; else bad "module-noinline" "calls left: $calls"; fi
 else
-    bad "module-noinline" "g was inlined: $(cat err)"
+    bad "module-noinline" "$(cat err)"
 fi
 cd ..
 
