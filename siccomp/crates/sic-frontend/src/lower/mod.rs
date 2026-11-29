@@ -295,6 +295,9 @@ pub struct Lowerer {
     pub float_vararg_externs: HashSet<String>,
     /// File-scope variables declared `__attribute__((weak))`.
     weak_vars: Vec<String>,
+    /// Struct methods declared `noinline` / `always_inline`, by symbol.
+    method_noinline: Vec<String>,
+    method_always_inline: Vec<String>,
     /// sic RTTI (sic.md §"RTTI"): canonical type name → the emitted static
     /// `__sic_type_info` record, so repeated `typeid(x)` of the same type share
     /// one record.
@@ -445,6 +448,8 @@ impl Lowerer {
             pending_async: None,
             float_vararg_externs: HashSet::default(),
             weak_vars: Vec::new(),
+            method_noinline: Vec::new(),
+            method_always_inline: Vec::new(),
             type_info_globals: HashMap::default(),
             bitfield_defs: HashMap::default(),
             bitfield_variant: HashMap::default(),
@@ -704,8 +709,13 @@ impl Lowerer {
         for (f, sec) in &tu.fn_sections {
             if !self.module.fn_sections.iter().any(|(g, _)| g == f) { self.module.fn_sections.push((f.clone(), sec.clone())); }
         }
-        for name in &tu.always_inline {
-            for f in self.module.functions.iter_mut().filter(|f| &f.name == name) { f.always_inline = true; }
+        // In a module an exported function is `<module>_<name>` by now.
+        let exported = |f: &sic_ir::Function, name: &str, m: &Option<String>| f.name == name
+            || m.as_ref().is_some_and(|m| f.name.len() == m.len() + 1 + name.len()
+                && f.name.starts_with(m.as_str()) && f.name[m.len()..].starts_with('_') && f.name.ends_with(name));
+        let module = self.current_module.clone();
+        for name in tu.always_inline.iter().chain(&self.method_always_inline) {
+            for f in self.module.functions.iter_mut().filter(|f| exported(f, name, &module)) { f.always_inline = true; }
         }
         for name in &tu.noreturn {
             if !self.module.noreturn.contains(name) { self.module.noreturn.push(name.clone()); }
@@ -723,8 +733,8 @@ impl Lowerer {
         }
         // `noinline` (sic ignored it): the kernel keeps such a function's own
         // frame and return address (`rest_init`, stack-depth checks).
-        for name in &tu.noinline {
-            for f in self.module.functions.iter_mut().filter(|f| &f.name == name) { f.noinline = true; }
+        for name in tu.noinline.iter().chain(&self.method_noinline) {
+            for f in self.module.functions.iter_mut().filter(|f| exported(f, name, &module)) { f.noinline = true; }
         }
         // A weak definition can be replaced at link time, so a call must reach the
         // symbol: never expanded, even in its own unit (Linux's `__weak` defaults).
@@ -3018,6 +3028,8 @@ impl Lowerer {
                                 Some(md) => format!("{}_{}__{}", md, sname, m.name),
                                 None => format!("__sic_m_{}_{}", sname, m.name),
                             };
+                            if m.noinline { self.method_noinline.push(mangled.clone()); }
+                            if m.always_inline { self.method_always_inline.push(mangled.clone()); }
                             // `clone` (sic.md §"Copying: clone") is how a copy is
                             // made — nested clones rely on its shape.
                             if m.name == "clone" && self.sic {

@@ -38,6 +38,9 @@ pub struct Parser {
     /// Inside one, `new(` may name a function (`ns::new`); outside, `new` is
     /// only the allocation keyword.
     ns_depth: usize,
+    /// The namespaces around the declaration being parsed, outermost first: a
+    /// function's attributes are recorded under its flattened name (`A__B__f`).
+    ns_path: Vec<String>,
     /// sic: this unit is a module (`module m;`) — its top level is the module's
     /// namespace, so a keyword may name a function there (`m::new`).
     in_module: bool,
@@ -231,7 +234,7 @@ impl Parser {
                 }
             }
         }
-        let mut p = Parser { complex_typedefs: HashSet::default(), typedef_aligns: HashMap::default(), stmt_attrs: false, array_typedefs: HashMap::default(), pending_visibility: None, decl_hidden: false, hidden: HashSet::default(), visible: HashSet::default(), volatile_typedefs: HashSet::default(), lazy_bodies: Vec::new(), tokens, pos: 0, typedefs, generic_enums, generic_fns, pending_type_params: Vec::new(), expr_types: Vec::new(), ns_depth: 0, in_module: false, kw_names: false, local_labels: Vec::new(), addr_labels: None, local_label_count: 0, src_chars: Vec::new(), source_file, lang, pending_vector_size: None, pending_constructor: None, pending_always_inline: false, always_inline: Vec::new(), pending_noinline: false, pending_cc: None, noinline: Vec::new(), weak_fns: Vec::new(), file_asm: Vec::new(), pending_alias: None, pending_gnu_inline: false, gnu_inline: Vec::new(), pending_used: false, pending_section: None, used_fns: Vec::new(), pending_asm_label: None, reg_vars: Vec::new(), fn_sections: Vec::new(), pending_no_ssp: false, no_stack_protector: Vec::new(), pending_patchable: None, patchable_entry: Vec::new(), pending_target: None, fn_targets: Vec::new(), pending_noreturn: false, noreturn: Vec::new(), pending_ms_abi: false, decl_ms_abi: false, ms_abi_fns: Vec::new(), pending_weak: false, pending_cleanup: None, pending_unused: false, local_decls: Vec::new(), pending_thread_local: false, pending_packed: false, pending_order: None, pending_aligned: None, pending_aligned_expr: None, pending_private: false, pending_async: false, func_vars: HashSet::default(), pending_decls: Vec::new(), macros: HashMap::default(), macro_matching: false, macro_expansions: 0, macro_counter: 0, declared_fns: HashSet::default(), stmt_block_item: false, macro_depth: 0, last_macro: String::new(), prelude_macros: HashSet::default(), last_expansion: String::new(), strict_files: Vec::new() };
+        let mut p = Parser { complex_typedefs: HashSet::default(), typedef_aligns: HashMap::default(), stmt_attrs: false, array_typedefs: HashMap::default(), pending_visibility: None, decl_hidden: false, hidden: HashSet::default(), visible: HashSet::default(), volatile_typedefs: HashSet::default(), lazy_bodies: Vec::new(), tokens, pos: 0, typedefs, generic_enums, generic_fns, pending_type_params: Vec::new(), expr_types: Vec::new(), ns_depth: 0, ns_path: Vec::new(), in_module: false, kw_names: false, local_labels: Vec::new(), addr_labels: None, local_label_count: 0, src_chars: Vec::new(), source_file, lang, pending_vector_size: None, pending_constructor: None, pending_always_inline: false, always_inline: Vec::new(), pending_noinline: false, pending_cc: None, noinline: Vec::new(), weak_fns: Vec::new(), file_asm: Vec::new(), pending_alias: None, pending_gnu_inline: false, gnu_inline: Vec::new(), pending_used: false, pending_section: None, used_fns: Vec::new(), pending_asm_label: None, reg_vars: Vec::new(), fn_sections: Vec::new(), pending_no_ssp: false, no_stack_protector: Vec::new(), pending_patchable: None, patchable_entry: Vec::new(), pending_target: None, fn_targets: Vec::new(), pending_noreturn: false, noreturn: Vec::new(), pending_ms_abi: false, decl_ms_abi: false, ms_abi_fns: Vec::new(), pending_weak: false, pending_cleanup: None, pending_unused: false, local_decls: Vec::new(), pending_thread_local: false, pending_packed: false, pending_order: None, pending_aligned: None, pending_aligned_expr: None, pending_private: false, pending_async: false, func_vars: HashSet::default(), pending_decls: Vec::new(), macros: HashMap::default(), macro_matching: false, macro_expansions: 0, macro_counter: 0, declared_fns: HashSet::default(), stmt_block_item: false, macro_depth: 0, last_macro: String::new(), prelude_macros: HashSet::default(), last_expansion: String::new(), strict_files: Vec::new() };
         if lang == Lang::Sic { p.load_prelude_macros(); }
         p
     }
@@ -576,6 +579,7 @@ impl Parser {
             self.expect(TokenKind::LBrace)?;
             let mut decls = Vec::new();
             self.ns_depth += 1;
+            self.ns_path.push(name.clone());
             let body = (|| -> Result<()> {
             while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
                 if self.eat(TokenKind::Semi) { continue; }
@@ -593,6 +597,7 @@ impl Parser {
             Ok(())
             })();
             self.ns_depth -= 1;
+            self.ns_path.pop();
             body?;
             self.expect(TokenKind::RBrace)?;
             self.eat(TokenKind::Semi); // optional trailing `;`
@@ -695,10 +700,12 @@ impl Parser {
             // `__attribute__((constructor))` may appear before the specifiers or
             // after the declarator; take whichever was captured for this function.
             let ctor = self.pending_constructor.take();
+            // Under the name the namespace flattening gives it (`ns__f`).
+            let flat = self.ns_path.iter().map(|n| format!("{}__", n)).collect::<String>() + &name;
             if std::mem::take(&mut self.pending_always_inline) {
-                self.always_inline.push(name.clone());
+                self.always_inline.push(flat.clone());
             }
-            if std::mem::take(&mut self.pending_noinline) { self.noinline.push(name.clone()); }
+            if std::mem::take(&mut self.pending_noinline) { self.noinline.push(flat); }
             if self.pending_weak { self.weak_fns.push(name.clone()); }
             self.note_visibility(&name);
             if self.pending_gnu_inline { self.gnu_inline.push(name.clone()); }
@@ -1627,7 +1634,7 @@ impl Parser {
             self.skip_attributes();
             let body = self.parse_compound_stmt_as_stmts()?;
             self.eat(TokenKind::Semi);
-            return Ok(Some(StructMethod { kind: MethodKind::Dtor, name, ret_ty: QualType::new(AstType::Void), params, variadic, body, is_async: false, span: sp }));
+            return Ok(Some(StructMethod { kind: MethodKind::Dtor, name, ret_ty: QualType::new(AstType::Void), params, variadic, body, is_async: false, noinline: false, always_inline: false, span: sp }));
         }
         let start = self.pos;
         // Speculatively parsing a ctor/method rewinds `pos` on failure, but parsing a
@@ -1646,7 +1653,7 @@ impl Parser {
                         self.skip_attributes();
                         let body = self.parse_compound_stmt_as_stmts()?;
                         self.eat(TokenKind::Semi);
-                        return Ok(Some(StructMethod { kind: MethodKind::Ctor, name: sname.to_string(), ret_ty: QualType::new(AstType::Void), params, variadic, body, is_async: false, span: sp }));
+                        return Ok(Some(StructMethod { kind: MethodKind::Ctor, name: sname.to_string(), ret_ty: QualType::new(AstType::Void), params, variadic, body, is_async: false, noinline: false, always_inline: false, span: sp }));
                     }
                 }
                 self.pos = save; // not a constructor — rewind
@@ -1675,7 +1682,11 @@ impl Parser {
                     self.skip_attributes();
                     let body = self.parse_compound_stmt_as_stmts()?;
                     self.eat(TokenKind::Semi);
-                    return Ok(Some(StructMethod { kind: MethodKind::Method, name, ret_ty: *ret, params, variadic, body, is_async, span: sp.clone() }));
+                    // The attributes before the method (`__attribute__((noinline))
+                    // void m(S *self)`) are its own.
+                    let noinline = std::mem::take(&mut self.pending_noinline);
+                    let always_inline = std::mem::take(&mut self.pending_always_inline);
+                    return Ok(Some(StructMethod { kind: MethodKind::Method, name, ret_ty: *ret, params, variadic, body, is_async, noinline, always_inline, span: sp.clone() }));
                 }
             }
             Ok(None)
