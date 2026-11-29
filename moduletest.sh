@@ -1660,6 +1660,19 @@ EOF
     cd ..
 fi
 
+# ── a folder module keeps its files' `noinline` (the attribute was dropped when
+# the files became one unit) ──
+mkdir -p noinl/ni && cd noinl
+printf 'module ni;\nstatic int g(int x) __attribute__((noinline));\n' > ni/ni.sic
+printf 'static int g(int x) { int s = 0; for (int i = 0; i < x; i++) s += i * x; return s; }\n' >> ni/ni.sic
+printf 'int F(int y) { return g(y) + g(y + 1); }\n' >> ni/ni.sic
+if "$SIC" -O2 --emit-module ni 2>err && nm ni/libni.a | grep -q ' t g$'; then
+    ok "module-noinline"
+else
+    bad "module-noinline" "g was inlined: $(cat err)"
+fi
+cd ..
+
 # ── which preprocessor: $SIC_CPP, $CPP unless it is sic itself, the built-in one,
 # sic-cpp, cpp ──
 mkdir -p cpporder && cd cpporder
