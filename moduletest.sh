@@ -1682,6 +1682,23 @@ else
 fi
 cd ..
 
+# ── a private struct's methods stay in the module (not exported, so they can be
+# inlined); a public struct's are exported ──
+mkdir -p pvt/pv && cd pvt
+printf 'module pv;\nprivate struct L {\n    int n;\n    int add(L *self, int k) { self->n += k; return self->n; }\n}\n' > pv/pv.sic
+printf 'struct P {\n    int n;\n    int add(P *self, int k) { self->n += k; return self->n; }\n}\n' >> pv/pv.sic
+printf 'int F(int y) { L l; l.n = y; P p; p.n = y; return l.add(1) + p.add(2); }\n' >> pv/pv.sic
+if "$SIC" -O2 --emit-module pv 2>err; then
+    if nm pv/libpv.a | grep -q ' T pv_P__add$' && ! nm pv/libpv.a | grep -q ' T pv_L__add$'; then
+        ok "private-methods"
+    else
+        bad "private-methods" "$(nm pv/libpv.a | grep add)"
+    fi
+else
+    bad "private-methods" "$(cat err)"
+fi
+cd ..
+
 # ── which preprocessor: $SIC_CPP, $CPP unless it is sic itself, the built-in one,
 # sic-cpp, cpp ──
 mkdir -p cpporder && cd cpporder
