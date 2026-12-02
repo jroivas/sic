@@ -209,6 +209,9 @@ impl<'m> FuncCtx<'m> {
                             return Ok(super::super::types::sic_string_type(self.ptr_size()));
                         }
                     }
+                    if self.str_enum(base).is_some() {
+                        return Ok(super::super::types::sic_string_type(self.ptr_size()));
+                    }
                     if self.is_tagged_enum_struct(&base_ty) {
                         return Ok(super::super::types::sic_string_type(self.ptr_size()));
                     }

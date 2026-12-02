@@ -220,7 +220,9 @@ if (c.str == "Color::BLUE") … // it's an ordinary string
 ```
 
 An out-of-range value (e.g. `(enum Color)99`) yields `"Color::?"`. This applies to
-variables, parameters, function results, and bare constants alike.
+any expression of the enum: variables, parameters, function results, casts
+(`((Color)n).str`), constants bare or qualified (`Color::RED.str`), struct fields
+(`p->color.str`) and ternaries whose arms are the same enum.
 
 ### Equality
 

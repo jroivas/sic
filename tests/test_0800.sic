@@ -1,0 +1,24 @@
+// `.str` names an enum value's variant from any expression of the enum: a
+// variable, a cast, a call, a qualified constant, an out-of-range value, a
+// ternary, a field and a field through a pointer (only variables and bare
+// constants worked). Returns 0.
+enum Kind { A, B, C };
+Kind f() { return Kind::B; }
+struct H { Kind k; int n; }
+int main()
+{
+    int k = 2;
+    Kind v = (Kind)k;
+    H h;
+    h.k = Kind::C;
+    H *p = &h;
+    if (v.str != "Kind::C") return 1;
+    if (((Kind)k).str != "Kind::C") return 2;
+    if (f().str != "Kind::B") return 3;
+    if (Kind::A.str != "Kind::A") return 4;
+    if (((Kind)7).str != "Kind::?") return 5;
+    if ((k > 1 ? Kind::A : Kind::B).str != "Kind::A") return 6;
+    if (h.k.str != "Kind::C") return 7;
+    if (p->k.str != "Kind::C") return 8;
+    return 0;
+}

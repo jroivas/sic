@@ -1143,6 +1143,17 @@ impl<'m> FuncCtx<'m> {
                             return self.enum_str_literal(&format!("{}::{}", en, id));
                         }
                     }
+                    // `E::A.str` is known now; any other expression of a payload-
+                    // less enum (`((E)k).str`, `f().str`) maps its value at run time.
+                    if let ExprKind::EnumVariant { enum_name, variant } = &base.kind {
+                        if self.lowerer.c_enum_defs.contains_key(enum_name) {
+                            return self.enum_str_literal(&format!("{}::{}", enum_name, variant));
+                        }
+                    }
+                    if let Some(en) = self.str_enum(base) {
+                        let vs = self.lowerer.c_enum_defs.get(&en).cloned().unwrap_or_default();
+                        return self.emit_enum_str(base, &en, &vs);
+                    }
                     // A tagged-enum value (any expression) → its variant name from
                     // the runtime tag.
                     if let Ok(t) = self.infer_expr_type(base) {
