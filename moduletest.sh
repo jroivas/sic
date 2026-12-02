@@ -1734,6 +1734,37 @@ else
 fi
 cd ..
 
+# ── function attributes in a module, on exported functions (`<module>_f`) and in
+# a namespace (`ns__f`): weak, section, visibility and used were all lost ──
+mkdir -p fnattr/at && cd fnattr
+cat > at/at.sic <<'EOF'
+module at;
+namespace ns {
+    __attribute__((weak)) int wk(int x) { return x + 1; }
+    __attribute__((section(".text.mine"))) int sec(int x) { return x + 2; }
+    __attribute__((visibility("hidden"))) int hid(int x) { return x + 3; }
+    __attribute__((used)) static int keep(int x) { return x + 4; }
+}
+__attribute__((weak)) int twk(int x) { return x + 1; }
+__attribute__((section(".text.mine2"))) int tsec(int x) { return x + 2; }
+__attribute__((visibility("hidden"))) int thid(int x) { return x + 3; }
+int F(int y) { return ns::wk(y) + ns::sec(y) + ns::hid(y) + twk(y) + tsec(y) + thid(y); }
+EOF
+if "$SIC" -O2 --emit-module at 2>err; then
+    syms="$(nm at/libat.a)"; secs="$(readelf -SW at/libat.a)"; vis="$(readelf -sW at/libat.a)"
+    if grep -q ' W at_ns__wk$' <<< "$syms" && grep -q ' W at_twk$' <<< "$syms" \
+        && grep -q ' t ns__keep$' <<< "$syms" \
+        && grep -q '\.text\.mine ' <<< "$secs" && grep -q '\.text\.mine2 ' <<< "$secs" \
+        && grep -q 'HIDDEN.*at_ns__hid$' <<< "$vis" && grep -q 'HIDDEN.*at_thid$' <<< "$vis"; then
+        ok "module-fn-attributes"
+    else
+        bad "module-fn-attributes" "$(grep -E 'wk|keep' <<< "$syms" | tr '\n' ' ')"
+    fi
+else
+    bad "module-fn-attributes" "$(cat err)"
+fi
+cd ..
+
 # ── which preprocessor: $SIC_CPP, $CPP unless it is sic itself, the built-in one,
 # sic-cpp, cpp ──
 mkdir -p cpporder && cd cpporder
