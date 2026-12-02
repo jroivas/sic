@@ -24,7 +24,9 @@ agreement with the Rust output.
     `release/0.3.x` (made from tag `0.3.0`); dot releases are tagged from it.
   - A bug or a missing language piece that blocks sicsic is fixed the same way.
   - `git diff release/0.3.x main -- siccomp` must stay empty, apart from
-    fixes that haven't been picked yet.
+    fixes that haven't been picked yet and the version: main is `0.4.0-dev`,
+    the branch its 0.3.x. A version change (`./setversion.sh`) is never
+    cherry-picked between them.
 - **sic/ builds with siccomp/.** It never uses a feature that siccomp/ lacks.
   When it needs one, that is a fix to siccomp/ as above.
 - **One part at a time, behind a switch.** The franken compiler contains both

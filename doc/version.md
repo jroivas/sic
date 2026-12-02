@@ -101,6 +101,9 @@ and v3 calling conventions (`ms_abi`).
   annotated tag. `release/release.sh` builds the packages of a tagged commit.
 - **Dot releases:** `0.3.x` releases come from branch `release/0.3.x`. Fixes are
   made on main, in `siccomp/`, and cherry-picked there, so `siccomp/` on main is
-  always the latest 0.3.x.
+  always the latest 0.3.x but for the version.
+- **Versions:** main is the next release, `0.4.0-dev`; the branch is its 0.3.x.
+  `./setversion.sh` runs on each branch for itself, and the commit is never
+  cherry-picked to the other.
 - **0.4:** the compiler written in SIC grows in `sic/`; `siccomp/` stays in the
   tree as the compiler that bootstraps it (sic/PLAN.md).
