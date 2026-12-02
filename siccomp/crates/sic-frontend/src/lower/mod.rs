@@ -298,6 +298,8 @@ pub struct Lowerer {
     pub float_vararg_externs: HashSet<String>,
     /// File-scope variables declared `__attribute__((weak))`.
     weak_vars: Vec<String>,
+    /// A module's exported symbols renamed `<module>_<name>`: old name → new.
+    module_renames: HashMap<String, String>,
     /// Struct methods declared `noinline` / `always_inline`, by symbol.
     method_noinline: Vec<String>,
     method_always_inline: Vec<String>,
@@ -453,6 +455,7 @@ impl Lowerer {
             float_vararg_externs: HashSet::default(),
             weak_vars: Vec::new(),
             method_noinline: Vec::new(),
+            module_renames: HashMap::default(),
             method_always_inline: Vec::new(),
             type_info_globals: HashMap::default(),
             bitfield_defs: HashMap::default(),
@@ -711,48 +714,50 @@ impl Lowerer {
             deps.sort();
             self.module.sic_module_deps = deps;
         }
-        self.module.used_functions.extend(tu.used_fns.iter().cloned());
+        // The attributes are kept by name; a module's exported symbols are
+        // `<module>_<name>` by now.
+        let renames = std::mem::take(&mut self.module_renames);
+        let fin = |n: &String| renames.get(n).cloned().unwrap_or_else(|| n.clone());
+        self.module.used_functions.extend(tu.used_fns.iter().map(fin));
         for (f, sec) in &tu.fn_sections {
-            if !self.module.fn_sections.iter().any(|(g, _)| g == f) { self.module.fn_sections.push((f.clone(), sec.clone())); }
+            let f = fin(f);
+            if !self.module.fn_sections.iter().any(|(g, _)| *g == f) { self.module.fn_sections.push((f, sec.clone())); }
         }
-        // In a module an exported function is `<module>_<name>` by now.
-        let exported = |f: &sic_ir::Function, name: &str, m: &Option<String>| f.name == name
-            || m.as_ref().is_some_and(|m| f.name.len() == m.len() + 1 + name.len()
-                && f.name.starts_with(m.as_str()) && f.name[m.len()..].starts_with('_') && f.name.ends_with(name));
-        let module = self.current_module.clone();
-        for name in tu.always_inline.iter().chain(&self.method_always_inline) {
-            for f in self.module.functions.iter_mut().filter(|f| exported(f, name, &module)) { f.always_inline = true; }
+        for name in tu.always_inline.iter().map(fin).chain(self.method_always_inline.iter().cloned()) {
+            for f in self.module.functions.iter_mut().filter(|f| f.name == name) { f.always_inline = true; }
         }
-        for name in &tu.noreturn {
-            if !self.module.noreturn.contains(name) { self.module.noreturn.push(name.clone()); }
+        for name in tu.noreturn.iter().map(fin) {
+            if !self.module.noreturn.contains(&name) { self.module.noreturn.push(name); }
         }
-        for name in &tu.no_stack_protector {
-            if !self.module.no_stack_protector.contains(name) { self.module.no_stack_protector.push(name.clone()); }
+        for name in tu.no_stack_protector.iter().map(fin) {
+            if !self.module.no_stack_protector.contains(&name) { self.module.no_stack_protector.push(name); }
         }
         for t in &tu.fn_targets {
+            let t = (fin(&t.0), t.1.clone());
             self.module.fn_targets.retain(|q| q.0 != t.0);
-            self.module.fn_targets.push(t.clone());
+            self.module.fn_targets.push(t);
         }
         for p in &tu.patchable_entry {
+            let p = (fin(&p.0), p.1, p.2);
             self.module.patchable_entry.retain(|q| q.0 != p.0);
-            self.module.patchable_entry.push(p.clone());
+            self.module.patchable_entry.push(p);
         }
         // `noinline` (sic ignored it): the kernel keeps such a function's own
         // frame and return address (`rest_init`, stack-depth checks).
-        for name in tu.noinline.iter().chain(&self.method_noinline) {
-            for f in self.module.functions.iter_mut().filter(|f| exported(f, name, &module)) { f.noinline = true; }
+        for name in tu.noinline.iter().map(fin).chain(self.method_noinline.iter().cloned()) {
+            for f in self.module.functions.iter_mut().filter(|f| f.name == name) { f.noinline = true; }
         }
         // A weak definition can be replaced at link time, so a call must reach the
         // symbol: never expanded, even in its own unit (Linux's `__weak` defaults).
-        for name in &tu.weak_fns {
-            for f in self.module.functions.iter_mut().filter(|f| &f.name == name) {
+        for name in tu.weak_fns.iter().map(fin) {
+            for f in self.module.functions.iter_mut().filter(|f| f.name == name) {
                 f.linkage = Linkage::Weak;
                 f.noinline = true;
             }
         }
-        self.module.weak_externs = tu.weak_fns.iter().chain(&self.weak_vars).cloned().collect();
-        self.module.hidden_symbols = tu.hidden.iter().cloned().collect();
-        self.module.visible_symbols = tu.visible.iter().cloned().collect();
+        self.module.weak_externs = tu.weak_fns.iter().map(fin).chain(self.weak_vars.iter().cloned()).collect();
+        self.module.hidden_symbols = tu.hidden.iter().map(fin).collect();
+        self.module.visible_symbols = tu.visible.iter().map(fin).collect();
         self.module.file_asm = tu.file_asm.clone();
         self.module.imported_links = std::mem::take(&mut self.imported_links);
         self.module.float_vararg_externs =
@@ -782,12 +787,14 @@ impl Lowerer {
                 && !f.name.starts_with("__sic_")
                 && !f.name.starts_with(&format!("{}_", module))
             {
-                f.name = format!("{}_{}", module, f.name);
+                let new = format!("{}_{}", module, f.name);
+                self.module_renames.insert(std::mem::replace(&mut f.name, new.clone()), new);
             }
         }
         for g in &mut self.module.globals {
             if g.linkage == Linkage::External {
-                g.name = format!("{}_{}", module, g.name);
+                let new = format!("{}_{}", module, g.name);
+                self.module_renames.insert(std::mem::replace(&mut g.name, new.clone()), new);
             }
         }
     }

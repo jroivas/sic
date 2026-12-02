@@ -693,30 +693,31 @@ impl Parser {
             let ret_ty = *ret.clone();
 
             self.skip_decl_tail();
+            // The function's attributes are kept under the name the namespace
+            // flattening gives it (`ns__f`; outside a namespace, `name`).
+            let flat = self.ns_path.iter().map(|n| format!("{}__", n)).collect::<String>() + &name;
             // `ms_abi` after the declarator (`void f(void) __attribute__((ms_abi));`).
             if std::mem::take(&mut self.pending_ms_abi) || ty.qualifiers.contains(&TypeQual::MsAbi) {
-                if !self.ms_abi_fns.contains(&name) { self.ms_abi_fns.push(name.clone()); }
+                if !self.ms_abi_fns.contains(&flat) { self.ms_abi_fns.push(flat.clone()); }
             }
             // `__attribute__((constructor))` may appear before the specifiers or
             // after the declarator; take whichever was captured for this function.
             let ctor = self.pending_constructor.take();
-            // Under the name the namespace flattening gives it (`ns__f`).
-            let flat = self.ns_path.iter().map(|n| format!("{}__", n)).collect::<String>() + &name;
             if std::mem::take(&mut self.pending_always_inline) {
                 self.always_inline.push(flat.clone());
             }
-            if std::mem::take(&mut self.pending_noinline) { self.noinline.push(flat); }
-            if self.pending_weak { self.weak_fns.push(name.clone()); }
-            self.note_visibility(&name);
-            if self.pending_gnu_inline { self.gnu_inline.push(name.clone()); }
+            if std::mem::take(&mut self.pending_noinline) { self.noinline.push(flat.clone()); }
+            if self.pending_weak { self.weak_fns.push(flat.clone()); }
+            self.note_visibility(&flat);
+            if self.pending_gnu_inline { self.gnu_inline.push(flat.clone()); }
             self.take_alias(&name, &storage);
             let used = std::mem::take(&mut self.pending_used);
-            if used { self.used_fns.push(name.clone()); }
-            if let Some(sec) = self.pending_section.take() { self.fn_sections.push((name.clone(), sec)); }
-            if std::mem::take(&mut self.pending_no_ssp) { self.no_stack_protector.push(name.clone()); }
-            if let Some((n, m)) = self.pending_patchable.take() { self.patchable_entry.push((name.clone(), n, m)); }
-            if let Some(t) = self.pending_target.take() { self.fn_targets.push((name.clone(), t)); }
-            if std::mem::take(&mut self.pending_noreturn) && !self.noreturn.contains(&name) { self.noreturn.push(name.clone()); }
+            if used { self.used_fns.push(flat.clone()); }
+            if let Some(sec) = self.pending_section.take() { self.fn_sections.push((flat.clone(), sec)); }
+            if std::mem::take(&mut self.pending_no_ssp) { self.no_stack_protector.push(flat.clone()); }
+            if let Some((n, m)) = self.pending_patchable.take() { self.patchable_entry.push((flat.clone(), n, m)); }
+            if let Some(t) = self.pending_target.take() { self.fn_targets.push((flat.clone(), t)); }
+            if std::mem::take(&mut self.pending_noreturn) && !self.noreturn.contains(&flat) { self.noreturn.push(flat.clone()); }
             if let Some((what, at)) = self.pending_cc.take() {
                 if !self.at(TokenKind::Semi) && !self.at(TokenKind::Comma) && !self.at(TokenKind::Eof) {
                     crate::diag::warn("unsupported-attribute", at.file.as_deref(), at.line, at.col, &what);
