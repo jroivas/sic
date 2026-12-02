@@ -237,6 +237,9 @@ pub struct Lowerer {
     /// `(struct, field)` pairs declared `const` (`struct S { const int id; }`):
     /// assigning such a member is a compile error.
     pub const_fields: HashSet<(String, String)>,
+    /// A struct's fields of a payload-less enum type: (struct, field) → enum, for
+    /// `s.field.str` (the IR keeps only the integer).
+    pub(crate) field_enums: HashMap<(String, String), String>,
     /// Typedefs of GCC vectors and members declared with one. Vectors and C arrays
     /// share the IR type, so only the declaration tells them apart.
     pub vector_typedefs: HashSet<String>,
@@ -430,6 +433,7 @@ impl Lowerer {
             struct_ctor: HashMap::default(),
             struct_dtor: HashMap::default(),
             const_fields: HashSet::default(),
+            field_enums: HashMap::default(),
             vector_typedefs: HashSet::default(),
             vector_fields: HashSet::default(),
             method_error: None,
@@ -1418,6 +1422,9 @@ impl Lowerer {
             for f in fields {
                 if let (Some(fname), true) = (&f.name, qt_top_const(&f.ty)) {
                     self.const_fields.insert((name.clone(), fname.clone()));
+                }
+                if let (Some(fname), Some(en)) = (&f.name, self.c_enum_name_of_ast(&f.ty.ty)) {
+                    self.field_enums.insert((name.clone(), fname.clone()), en);
                 }
             }
             // A member naming the struct itself (`Node *next;`, sic's bare tag)

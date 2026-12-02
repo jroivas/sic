@@ -111,7 +111,7 @@ pub enum Cleanup {
 /// IR, so this recovers whether a value is a specific enum, a plain integer, or
 /// something we cannot positively classify (treated permissively).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum EnumClass {
+pub(crate) enum EnumClass {
     Enum(String),
     Int,
     Unknown,
@@ -1664,7 +1664,27 @@ impl<'m> FuncCtx<'m> {
     /// to `int` in the IR, so this recovers the *nominal* identity from the AST and
     /// the enum side-tables — enough to reject an `int`/other-enum flowing into an
     /// `enum E` slot, or an enum operand used in arithmetic, without a cast.
-    fn classify_enum(&self, e: &Expr) -> EnumClass {
+    /// The payload-less enum `e` has, for `e.str`: classify_enum's answer, or a
+    /// struct field of an enum type (`s.kind`, `p->kind`), which strict typing
+    /// does not look at.
+    pub(crate) fn str_enum(&self, e: &Expr) -> Option<String> {
+        use crate::ast::ExprKind;
+        if let EnumClass::Enum(en) = self.classify_enum(e) { return Some(en); }
+        let (base, name, arrow) = match &e.kind {
+            ExprKind::Field { base, name } => (base, name, false),
+            ExprKind::Arrow { base, name } => (base, name, true),
+            _ => return None,
+        };
+        let mut t = self.infer_expr_type(base).ok()?;
+        if arrow {
+            let Type::Pointer(p) = t else { return None };
+            t = *p;
+        }
+        let Type::Struct(st) = t else { return None };
+        self.lowerer.field_enums.get(&(st.name?, name.clone())).cloned()
+    }
+
+    pub(crate) fn classify_enum(&self, e: &Expr) -> EnumClass {
         use crate::ast::ExprKind;
         match &e.kind {
             // Bare numeric constants are plainly `int`.
