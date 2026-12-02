@@ -1699,6 +1699,41 @@ else
 fi
 cd ..
 
+# ── a module's functions named like the C library's (`free`, `write`, `abort`):
+# the runtime's and the compiler's calls still reach the C library (a string
+# release called the module's `free` and crashed) ──
+mkdir -p libcnames/lm libcnames/app && cd libcnames
+cat > lm/lm.sic <<'EOF'
+module lm;
+struct buf { usize n; u32 *data; }
+string greet(string s) { return "hi " + s; }
+buf make(u32 n) { buf b; b.n = n; b.data = new u32(n); return b; }
+void free(buf *b) { del b->data; b->data = NULL; }
+i32 write(i32 x) { return x * 2; }
+static i32 abort(i32 x) { return x + 1; }
+i32 uses(i32 x) { buf b = make(4); free(&b); return write(x) + abort(x); }
+i32 churn(string s) { string t = s + "!"; return (i32)t.size; }
+EOF
+cat > app/main.sic <<'EOF'
+import lm;
+#include <stdio.h>
+int main()
+{
+    string g = lm::greet("there");
+    auto b = lm::make(3);
+    lm::free(&b);
+    printf("%s %d %d %d %d\n", g.ptr, lm::write(21), lm::uses(5), b.data == NULL, lm::churn("abc"));
+    return 0;
+}
+EOF
+if "$SIC" -O2 --emit-module lm 2>err && "$SIC" -O2 -I lm app/main.sic -o app/main 2>>err; then
+    out="$(./app/main 2>&1)"
+    if [ "$out" = "hi there 42 16 1 4" ]; then ok "module-libc-names"; else bad "module-libc-names" "$out"; fi
+else
+    bad "module-libc-names" "$(head -5 err)"
+fi
+cd ..
+
 # ── which preprocessor: $SIC_CPP, $CPP unless it is sic itself, the built-in one,
 # sic-cpp, cpp ──
 mkdir -p cpporder && cd cpporder
