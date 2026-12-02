@@ -541,10 +541,12 @@ impl Lowerer {
         // sic struct methods (sic.md §"Memory safety" / §"Iterators"): hoist each
         // struct's member functions into ordinary free functions before lowering,
         // recording the method table. Only clones the unit when methods are present.
-        let needs_rewrite = self.sic && tu.decls.iter().any(|d|
-            decl_has_methods(d) || matches!(d, Decl::Namespace { .. }));
+        let clashes = if self.sic { libc_clashes(tu) } else { HashMap::default() };
+        let needs_rewrite = self.sic && (!clashes.is_empty() || tu.decls.iter().any(|d|
+            decl_has_methods(d) || matches!(d, Decl::Namespace { .. })));
         let owned_tu: Option<TranslationUnit> = if needs_rewrite {
             let mut t = tu.clone();
+            if !clashes.is_empty() { rename_libc_clashes(&mut t, &clashes); }
             // Flatten namespaces first (they may contain structs with methods).
             self.flatten_namespaces(&mut t);
             self.hoist_struct_methods(&mut t);
@@ -5897,6 +5899,60 @@ fn collect_init_names(init: &Initializer, out: &mut Vec<String>) {
 
 /// The named struct definitions (with their canonical name) carried by a top-level
 /// declaration that actually declare member functions (sic.md §"Memory safety").
+/// Whether a declaration comes from a module's own SIC source, not from a C header
+/// or the runtime the compiler prepends (`<sic runtime>`).
+fn from_sic_source(d: &Decl) -> bool {
+    let span = match d {
+        Decl::Func { span, .. } | Decl::Var { span, .. } | Decl::Namespace { span, .. } => span,
+        Decl::StructDecl(sd) => &sd.span,
+        _ => return true,
+    };
+    span.file.as_deref().map_or(true, |f| f.ends_with(".sic"))
+}
+
+/// A module's functions named like a C library function (`free`, `write`, `abort`,
+/// …): name → its symbol, `<module>_<name>`. The runtime the compiler prepends and
+/// the calls the compiler emits (string release, `new`, bounds failures) refer to
+/// the C library's by name, and found the module's instead.
+fn libc_clashes(tu: &TranslationUnit) -> HashMap<String, String> {
+    let mut out = HashMap::default();
+    let Some(module) = tu.decls.iter().find_map(|d| match d {
+        Decl::Module(n, _) => Some(n.clone()),
+        _ => None,
+    }) else { return out };
+    // What the C library has: its known functions, what C headers and the runtime
+    // declare, and what the runtime and the compiler call besides.
+    let mut libc: HashSet<&str> = libc_builtins::LIBC_PROTOTYPES.iter().map(|(n, _)| *n).collect();
+    libc.extend(["write", "read", "abort", "clock_gettime", "dprintf", "mmap", "mprotect", "munmap", "nanosleep", "sleep"]);
+    for d in &tu.decls {
+        if let Decl::Func { name, .. } = d {
+            if !from_sic_source(d) { libc.insert(name.as_str()); }
+        }
+    }
+    for d in &tu.decls {
+        if let Decl::Func { name, body: Some(_), .. } = d {
+            if from_sic_source(d) && libc.contains(name.as_str()) {
+                out.insert(name.clone(), format!("{}_{}", module, name));
+            }
+        }
+    }
+    out
+}
+
+/// Rename the `clashes` (see `libc_clashes`) in the module's own code: the
+/// functions, their prototypes and every reference.
+fn rename_libc_clashes(tu: &mut TranslationUnit, clashes: &HashMap<String, String>) {
+    let resolve = |name: &str| clashes.get(name).cloned();
+    let resolve_type = |_: &str| None;
+    for d in tu.decls.iter_mut() {
+        if !from_sic_source(d) { continue; }
+        if let Decl::Func { name, .. } = d {
+            if let Some(m) = clashes.get(name.as_str()) { *name = m.clone(); }
+        }
+        ns_resolve::NsRenamer::new(&resolve, &resolve_type).top_decl(d);
+    }
+}
+
 fn struct_defs_with_methods(d: &Decl) -> Vec<(String, &StructDef)> {
     let mut out = Vec::new();
     match d {
