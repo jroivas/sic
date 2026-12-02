@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.3.1 (2026-12-02)
+
+Fixes, and what the compiler written in SIC (0.4, `sic/`) needs from the 0.3
+compiler that builds it.
+
+### SIC
+
+- A module's function named like a C library function (`void free(buf *b)`,
+  `write`, `abort`) took over the C library's calls in its unit: releasing a
+  string called it, and the program crashed. The C library's calls reach the C
+  library now.
+- `noinline`, `always_inline`, `weak`, `section`, `visibility`, `used`,
+  `noreturn`, `no_stack_protector`, `target`, `patchable_function_entry` and
+  `ms_abi` were lost on struct methods, namespace members and a module's
+  exported functions, and a folder module (`--emit-module`) dropped its files'
+  `noinline` and global register variables.
+- A `private` struct's methods are internal to the module, so they can be
+  inlined (they were exported, and kept out of line).
+- `.str` names the variant of any expression of an enum: casts
+  (`((Kind)k).str`), function results, qualified constants (`Kind::A.str`),
+  struct fields and ternaries, not only variables and bare constants.
+- `std::buffer::Buffer` grows by its methods: `push`, `append`,
+  `append_string`, `reserve`, `view`, `clear`, `take`, and `set_capacity` /
+  `set_size` (`SetCapacity` & co stay, as wrappers). A local `Buffer` works
+  without `Create`.
+- `std`: C's character classes (`IsBlank`, `IsHexDigit`, `IsUpper`, `IsLower`,
+  `IsPunct`, `IsPrint`, `IsGraph`, `IsCntrl`), `ToUpper`, `ToLower`,
+  `HexDigitValue`, and Unicode's `IsWhiteSpace` and `IsScalarValue`.
+
+### Tools
+
+- `sic --version` ends with the compiler's identifier, `Clpiobd`: a letter per
+  part, uppercase where it is written in SIC ([doc/version.md](doc/version.md)).
+- `--emit-crate`: a struct field pointing to integers or floats comes across as
+  a raw pointer; a SIC function `Free` (Rust `free`) no longer clashes with the
+  crate's own.
+- The driver is a library (`sic::main_with`, with replaceable stages), and
+  `-dump-tokens` writes a unit's tokens: what the 0.4 compiler is built on.
+- The SIC modules' sources are in `lib/` (they were in `siccomp/lib/`).
+
 ## 0.3.0 (2026-11-27)
 
 ### Compatibility
