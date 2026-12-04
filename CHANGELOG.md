@@ -15,6 +15,33 @@ the parts written so far in SIC (`SIC_PARTS`, `sic -print-parts`).
   build with it; it is as fast. Identifiers outside ASCII follow C11's
   Annex D, as GCC and Clang do ([sic/DIFFERENCES.md](sic/DIFFERENCES.md)).
 
+## 0.3.2 (unreleased)
+
+### Compatibility
+
+- Modules built with 0.3.1 or earlier must be rebuilt: a `list` is laid out
+  differently. The manifest is version 4, so an older one is refused ("rebuild
+  the module with this sic"), and the list runtime's functions are new
+  (`__sic_vec_*`), so old and new objects can't link together silently.
+
+### SIC
+
+- **A list holds its elements themselves**, back to back, as a dynamic array
+  (sic/design/list.md); a plain `list` is the same array of `any`. It held each
+  element in a box (a type word, a slot, an owner kind) behind a runtime call
+  per access. `l.size`, `l[i]` and the room-left case of `add` are inline code:
+  a `list<u8>` takes a byte an element (it took 20), 50 M `add`s take 0.064 s
+  (were 0.52 s; a hand-written byte buffer 0.059 s) and reading them 0.005 s
+  (0.058 s). A struct element is used in place, `l[i].x = 3`, `l[i].f()`,
+  without a copy: 20 M field reads 0.010 s (0.043 s).
+- An index out of range is a bounds error, as an array's (it read a zero value,
+  and a write was dropped); `pop()` of an empty list too.
+- `&l[i]` is a compile error: the element moves when the list grows (it
+  compiled, and writing through it crashed).
+- A list's `.values` is the list itself (it made a borrowed copy): a range-`for`
+  over it is a loop over the elements, and a list that changes length inside it
+  stops the program ("list changed during iteration").
+
 ## 0.3.1 (2026-12-02)
 
 Fixes, and what the compiler written in SIC (0.4, `sic/`) needs from the 0.3

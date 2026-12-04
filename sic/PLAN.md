@@ -286,13 +286,8 @@ from its own location.
 Each gap is fixed in siccomp/ on main and cherry-picked to release/0.3.x
 when it blocks a part. Some will show up soon:
 
-- Every `list<T>` is stored like `list<any>`: a type word, a value slot and an
-  owned flag per element, and a runtime call per `add` or read. A `list<u8>`
-  takes 20 bytes a byte and adds 7x slower than a byte buffer; `list<Struct>`
-  reads box a copy. To design, then fix in 0.3.x: `list<T>` of scalars (then of
-  strings and structs) as one typed contiguous array, with `add` and indexing
-  inlined. Until then, byte buffers are `std::buffer::Buffer`, which grows by
-  its methods (`push`, `append`, `take`).
+- Done (0.3.2): a `list<T>` holds its elements unboxed, as a dynamic array
+  (sic/design/list.md); a struct element is used in place.
 - Calls into another module are never inlined. The lexer's character classes
   moved to std (`std::IsDigit` & co) and its lexing went from 195 M to 225 M
   instructions on the SQLite amalgamation (the stage: 453 M, the Rust lexer
