@@ -1796,7 +1796,12 @@ cd ..
 # ── which back end: -fbackend=, else $SIC_BACKEND, else the first built in ──
 mkdir -p backends && cd backends
 printf 'int main(void) { return 42; }\n' > a.c
-if "$SIC" -print-backends | grep -qx cranelift; then ok "backend-list"; else bad "backend-list" "no cranelift"; fi
+# The back ends built in: known ones, one at least (Cranelift, LLVM or both).
+if "$SIC" -print-backends | grep -qxE 'cranelift|llvm' && ! "$SIC" -print-backends | grep -qvxE 'cranelift|llvm'; then
+    ok "backend-list"
+else
+    bad "backend-list" "$("$SIC" -print-backends | tr '\n' ' ')"
+fi
 first="$("$SIC" -print-backends | head -1)"
 if "$SIC" -fbackend="$first" a.c -o a 2>err; ./a; [ $? -eq 42 ]; then ok "backend-select"; else bad "backend-select" "$(cat err)"; fi
 if "$SIC" -fbackend=nosuch -c a.c 2>err; then bad "backend-unknown" "accepted"
@@ -2155,13 +2160,15 @@ EOF
     for o in -O0 -O2; do
         if "$SIC" -fbackend=llvm $o -w keep.c -o keep 2>err; ./keep; [ $? -eq 42 ]; then ok "llvm-keep$o"; else bad "llvm-keep$o" "$(cat err)"; fi
     done
-    # Objects of both back ends in one program.
-    printf 'long twice(long x) { return x * 2; }\n' > a.c
-    printf 'long twice(long);\nint main(void) { return twice(21); }\n' > b.c
-    if "$SIC" -fbackend=llvm -O2 -c a.c -o a.o 2>err && "$SIC" -fbackend=cranelift -c b.c -o b.o 2>>err && "$SIC" a.o b.o -o ab 2>>err; ./ab; [ $? -eq 42 ]; then ok "llvm-mixed"; else bad "llvm-mixed" "$(cat err)"; fi
-    # A binary says what built it: both, when both did.
-    cmt="$(readelf -p .comment ab 2>/dev/null)"
-    if echo "$cmt" | grep -q "backend: llvm)" && echo "$cmt" | grep -q "backend: cranelift)"; then ok "llvm-comment"; else bad "llvm-comment" "got: $cmt"; fi
+    # Objects of both back ends in one program (when this sic has both).
+    if "$SIC" -print-backends | grep -qx cranelift; then
+        printf 'long twice(long x) { return x * 2; }\n' > a.c
+        printf 'long twice(long);\nint main(void) { return twice(21); }\n' > b.c
+        if "$SIC" -fbackend=llvm -O2 -c a.c -o a.o 2>err && "$SIC" -fbackend=cranelift -c b.c -o b.o 2>>err && "$SIC" a.o b.o -o ab 2>>err; ./ab; [ $? -eq 42 ]; then ok "llvm-mixed"; else bad "llvm-mixed" "$(cat err)"; fi
+        # A binary says what built it: both, when both did.
+        cmt="$(readelf -p .comment ab 2>/dev/null)"
+        if echo "$cmt" | grep -q "backend: llvm)" && echo "$cmt" | grep -q "backend: cranelift)"; then ok "llvm-comment"; else bad "llvm-comment" "got: $cmt"; fi
+    fi
     cd ..
 fi
 
