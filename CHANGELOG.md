@@ -42,6 +42,15 @@ the parts written so far in SIC (`SIC_PARTS`, `sic -print-parts`).
   over it is a loop over the elements, and a list that changes length inside it
   stops the program ("list changed during iteration").
 
+### Fixes
+
+- A string stored into a struct field (also `p->s = …` and a brace
+  initializer), a global or a kept `any` was a view of its source, and dangled
+  when that was a local buffer that went away: `holder h; h.s = buf; return h;`.
+  It now owns a copy, as a returned string did. A view of any `char*` but a
+  literal or a parameter is copied that way, as its buffer's lifetime is
+  unknown (`string s = p; return s;` with a local `char *p` copies too).
+
 ## 0.3.1 (2026-12-02)
 
 Fixes, and what the compiler written in SIC (0.4, `sic/`) needs from the 0.3
