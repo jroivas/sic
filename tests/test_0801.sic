@@ -1,0 +1,9 @@
+// A list index out of range is a bounds error, as an array's (sic.md §"List"):
+// it read a zero value. SIGABRT → exit 134.
+int main()
+{
+    list<int> l;
+    l.add(1);
+    int x = l[5];
+    return x == 0 ? 0 : 1;
+}

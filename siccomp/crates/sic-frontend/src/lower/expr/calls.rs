@@ -144,6 +144,16 @@ impl<'m> FuncCtx<'m> {
     }
 
     pub(crate) fn lower_call(&mut self, func_expr: &Expr, args: &[Expr], sp: &crate::lexer::Span) -> Result<Val> {
+        // A range-`for` over a list checks it did not change (`__sic_vec_changed`):
+        // the list runtime has it, which a unit that only iterates a list (a
+        // module's) may not include: declared here, it is the runtime's elsewhere.
+        if let ExprKind::Ident(n) = &func_expr.kind {
+            if n == "__sic_vec_changed" && args.is_empty() && self.lookup(n).is_none() {
+                let f = self.list_runtime_fn("__sic_vec_changed");
+                self.push_instr(Instr::Call { dest: None, func: f, args: vec![], ret_ty: Type::Void });
+                return Ok(Constant::zero());
+            }
+        }
         // `await task` (sic.md §"Async").
         if self.is_sic() {
             if let ExprKind::Ident(n) = &func_expr.kind {
@@ -463,10 +473,8 @@ impl<'m> FuncCtx<'m> {
                         {
                             return self.lower_list_pop_struct(base, &elem);
                         }
-                        let mangled = if super::super::types::is_any(&elem) { "__sic_list_pop_any".to_string() } else {
-                            self.lowerer.instantiate_generic_fn("__sic_list_pop", &[elem])
-                                .map_err(|e| if e.file.is_some() { e } else { CompileError::at(e.message, sp.file.clone(), sp.line, sp.col) })?
-                        };
+                        let mangled = self.lowerer.instantiate_generic_fn("__sic_vec_pop", &[elem])
+                            .map_err(|e| if e.file.is_some() { e } else { CompileError::at(e.message, sp.file.clone(), sp.line, sp.col) })?;
                         let is_ptr = matches!(self.infer_expr_type(base), Ok(Type::Pointer(p)) if super::super::types::is_list(&p));
                         let arg = if is_ptr { (**base).clone() } else {
                             Expr::new(ExprKind::Unary { op: crate::ast::UnOpKind::Addr, expr: base.clone() }, sp.clone())
@@ -560,6 +568,19 @@ impl<'m> FuncCtx<'m> {
                         self.define_local(hidden.clone(), rty, id);
                         let ident = Expr { kind: ExprKind::Ident(hidden), span: base.span.clone() };
                         Expr { kind: ExprKind::Unary { op: crate::ast::UnOpKind::Addr, expr: Box::new(ident) }, span: base.span.clone() }
+                    } else if self.is_sic() && self.is_in_list_elem(base) {
+                        // A method on a list element (`l[i].m()`): the element's
+                        // address, for the call only (`&l[i]` itself is refused: the
+                        // element moves when the list grows).
+                        let rty = self.infer_expr_type(base)?;
+                        let pty = Type::Pointer(Box::new(rty));
+                        let addr = self.lvalue_addr(base)?;
+                        let slot = self.alloc_val();
+                        self.push_instr(Instr::Alloca { dest: slot, ty: pty.clone(), align: None });
+                        self.push_instr(Instr::Store { val: addr, ptr: Val::Local(slot) });
+                        let hidden = format!("__sic_recv{}", slot.0);
+                        self.define_local(hidden.clone(), pty, slot);
+                        Expr { kind: ExprKind::Ident(hidden), span: base.span.clone() }
                     } else {
                         Expr { kind: ExprKind::Unary { op: crate::ast::UnOpKind::Addr, expr: Box::new(base.clone()) }, span: base.span.clone() }
                     };

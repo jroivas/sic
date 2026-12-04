@@ -1,0 +1,10 @@
+// `pop()` of an empty list reads its last element, which is out of range: a
+// bounds error (sic.md §"List"). It gave a zero value. SIGABRT → exit 134.
+int main()
+{
+    list<string> l;
+    l.add("x");
+    l.pop();
+    string s = l.pop();
+    return 0;
+}

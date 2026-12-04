@@ -34,7 +34,7 @@ impl<'m> FuncCtx<'m> {
         // that wasn't taken over by a binding.
         if !self.list_temps.is_empty() {
             let ls = std::mem::take(&mut self.list_temps);
-            let free = self.list_runtime_fn("__sic_list_free");
+            let free = self.list_runtime_fn("__sic_vec_free");
             for h in ls {
                 self.push_instr(Instr::Call { dest: None, func: free, args: vec![h], ret_ty: Type::Void });
             }
@@ -97,7 +97,7 @@ impl<'m> FuncCtx<'m> {
         self.flush_bigint_temps_from(mark.0);
         if self.list_temps.len() > mark.1 {
             let ls: Vec<Val> = self.list_temps.split_off(mark.1);
-            let free = self.list_runtime_fn("__sic_list_free");
+            let free = self.list_runtime_fn("__sic_vec_free");
             for h in ls {
                 self.push_instr(Instr::Call { dest: None, func: free, args: vec![h], ret_ty: Type::Void });
             }

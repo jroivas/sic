@@ -1,0 +1,15 @@
+// A range-`for` over a list's `.values` is a loop over the list itself (sic.md
+// §"List"): a list that changes length inside the loop stops the program ("list
+// changed during iteration"). SIGABRT → exit 134.
+int main()
+{
+    list<int> l;
+    l.add(1);
+    l.add(2);
+    int n = 0;
+    for (auto v : l.values) {
+        n += v;
+        if (n < 100) l.add(v);
+    }
+    return n;
+}

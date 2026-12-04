@@ -1,0 +1,9 @@
+// A write to a list index out of range is a bounds error (sic.md §"List"): it
+// was dropped. SIGABRT → exit 134.
+int main()
+{
+    list<int> l;
+    l.add(1);
+    l[9] = 3;
+    return 0;
+}

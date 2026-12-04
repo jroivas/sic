@@ -988,7 +988,7 @@ impl<'m> FuncCtx<'m> {
                         let w = self.lower_expr(base)?;
                         let wv = self.coerce(w, &Type::void_ptr())?;
                         let up = if is_dict { self.dict_runtime_fn("__sic_dict_upgrade") }
-                                 else { self.list_runtime_fn("__sic_list_upgrade") };
+                                 else { self.list_runtime_fn("__sic_vec_upgrade") };
                         let dest = self.alloc_val();
                         self.push_instr(Instr::Call { dest: Some(dest), func: up, args: vec![wv], ret_ty: cty.clone() });
                         self.val_types.insert(dest.0, cty.clone());
@@ -1112,12 +1112,7 @@ impl<'m> FuncCtx<'m> {
                     // sic `list` (sic.md §"List"): element count.
                     if matches!(self.infer_expr_type(base), Ok(t) if super::types::is_list(&t)
                         || matches!(&t, Type::Pointer(i) if super::types::is_list(i))) {
-                        let l = self.list_handle(base)?;
-                        let f = self.list_runtime_fn("__sic_list_len");
-                        let r = self.alloc_val();
-                        self.push_instr(Instr::Call { dest: Some(r), func: f, args: vec![l], ret_ty: Type::u64() });
-                        self.val_types.insert(r.0, Type::u64());
-                        return Ok(Val::Local(r));
+                        return self.list_len_inline(base);
                     }
                 }
                 // sic `.keys` / `.values` (sic.md §"Iterators"): materialize a
@@ -2384,29 +2379,45 @@ impl<'m> FuncCtx<'m> {
 
     // ─── sic `list` (sic.md §"List") ─────────────────────────────────────────
 
-    /// Resolve a `__sic_list_*` runtime function, declaring it as an extern if absent.
+    /// Resolve a `__sic_vec_*` runtime function, declaring it as an extern if absent.
     pub(crate) fn list_runtime_fn(&mut self, name: &str) -> FuncRef {
         if let Some(fr) = self.lowerer.module.func_ref_by_name(name) { return fr; }
         let u64t = Type::u64();
         let ptr = Type::void_ptr();
         let u64p = Type::Pointer(Box::new(u64t.clone()));
         let i32t = Type::i32();
+        let _ = (&u64p, &i32t);
         let (params, ret): (Vec<Type>, Type) = match name {
-            "__sic_list_new" => (vec![], ptr),
-            "__sic_list_push" => (vec![ptr, u64t.clone(), u64t, i32t], Type::Void),
-            "__sic_list_get" => (vec![ptr, u64t, u64p.clone(), u64p], i32t.clone()),
-            "__sic_list_set" => (vec![ptr, u64t.clone(), u64t.clone(), u64t, i32t], Type::Void),
-            "__sic_list_len" => (vec![ptr], u64t),
-            "__sic_list_free" | "__sic_list_retain" | "__sic_list_take_last"
-            | "__sic_list_weak_retain" | "__sic_list_weak_release" => (vec![ptr.clone()], Type::Void),
-            "__sic_list_upgrade" => (vec![ptr.clone()], ptr),
+            "__sic_vec_new" => (vec![u64t, ptr.clone()], ptr),
+            "__sic_vec_append" | "__sic_vec_upgrade" | "__sic_vec_keys" => (vec![ptr.clone()], ptr),
+            "__sic_vec_len" => (vec![ptr], u64t),
+            "__sic_vec_free" | "__sic_vec_retain" | "__sic_vec_take_last" | "__sic_vec_drop_last"
+            | "__sic_vec_weak_retain" | "__sic_vec_weak_release" => (vec![ptr.clone()], Type::Void),
+            "__sic_vec_changed" => (vec![], Type::Void),
             "__sic_any_to_elem" => (vec![ptr.clone(), ptr.clone(), ptr.clone()], Type::Void),
-            // `.keys`/`.values` (sic.md §"Iterators"): list → fresh `list` handle.
-            "__sic_list_values" | "__sic_list_keys" => (vec![ptr.clone()], ptr),
             _ => (vec![], Type::Void),
         };
         let sig = super::build_fn_sig(ret, params, false, self.ptr_size());
         self.lowerer.module.add_extern(sic_ir::ExternFunc { name: name.to_string(), sig })
+    }
+
+    /// Whether `e` is a list element, or a part of one (`l[i].f`, `l[i].a[2]`).
+    pub(crate) fn is_in_list_elem(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Index { base, .. } => {
+                matches!(self.infer_expr_type(base), Ok(t) if super::types::is_list(&t)
+                    || matches!(&t, Type::Pointer(i) if super::types::is_list(i)))
+                    || self.is_in_list_elem(base)
+            }
+            ExprKind::Field { base, .. } => self.is_in_list_elem(base),
+            _ => false,
+        }
+    }
+
+    /// The element type of a `list` (or a pointer to one) type.
+    fn list_elem_of_ty(&self, t: &Type) -> Type {
+        let t = match t { Type::Pointer(i) if super::types::is_list(i) => (**i).clone(), _ => t.clone() };
+        super::types::resolve_aggregate(&super::types::list_elem(&t, self.ptr_size()), &self.lowerer.struct_types)
     }
 
     /// The element type of a `list` subscript/method base.
@@ -2498,82 +2509,207 @@ impl<'m> FuncCtx<'m> {
         self.check_tuple_shape(&elem, val, "stored as")
     }
 
-    pub(crate) fn lower_list_push(&mut self, base: &Expr, val: &Expr, _sp: &crate::lexer::Span) -> Result<()> {
+    pub(crate) fn lower_list_push(&mut self, base: &Expr, val: &Expr, sp: &crate::lexer::Span) -> Result<()> {
         self.check_closure_escape(val, "stored in a container")?;
         self.container_tuple_shape(base, val, false)?;
         let elem = self.list_elem_of(base);
-        self.ensure_container_created(base, _sp)?;
+        self.ensure_container_created(base, sp)?;
         let l = self.list_handle(base)?;
-        let (vty, vslot, vowned) = self.container_box_value(val, &elem)?;
-        let f = self.list_runtime_fn("__sic_list_push");
-        self.push_instr(Instr::Call { dest: None, func: f, args: vec![l, vty, vslot, vowned], ret_ty: Type::Void });
+        let l = self.coerce(l, &Type::void_ptr())?;
+        let a = self.list_append_slot(l, &elem)?;
+        self.store_list_elem(a, &elem, base, val, sp, true)
+    }
+
+    /// The address of a new last element of list `l` (its handle, not NULL):
+    /// inline while there is room (zeroed when the element type owns something:
+    /// a value is stored into it as into a place), else `__sic_vec_append`.
+    fn list_append_slot(&mut self, l: Val, elem: &Type) -> Result<Val> {
+        let u64t = Type::u64();
+        let field = |s: &mut Self, off: i64| -> Val {
+            let p = s.alloc_val();
+            s.push_instr(Instr::GetElemPtr { dest: p, base: l.clone(), index: Constant::int(off), elem_size: 1, result_ty: Type::char_ptr() });
+            Val::Local(p)
+        };
+        let lenp = field(self, 8);
+        let capp = field(self, 16);
+        let len = self.alloc_val();
+        self.push_instr(Instr::Load { dest: len, ptr: lenp.clone(), ty: u64t.clone() });
+        self.val_types.insert(len.0, u64t.clone());
+        let cap = self.alloc_val();
+        self.push_instr(Instr::Load { dest: cap, ptr: capp, ty: u64t.clone() });
+        self.val_types.insert(cap.0, u64t.clone());
+        let room = self.alloc_val();
+        self.push_instr(Instr::Cmp { dest: room, op: CmpOp::IULt, lhs: Val::Local(len), rhs: Val::Local(cap), ty: u64t.clone() });
+        let pty = Type::Pointer(Box::new(elem.clone()));
+        let out = self.alloc_val();
+        self.push_instr(Instr::Alloca { dest: out, ty: pty.clone(), align: None });
+        let fast_bb = self.new_block_after_current();
+        let slow_bb = self.new_block_after_current();
+        let join_bb = self.new_block_after_current();
+        self.set_terminator(Terminator::CondJump { cond: Val::Local(room), then_bb: fast_bb, else_bb: slow_bb });
+
+        self.switch_to_block(fast_bb);
+        let data = self.alloc_val();
+        self.push_instr(Instr::Load { dest: data, ptr: l.clone(), ty: Type::char_ptr() });
+        self.val_types.insert(data.0, Type::char_ptr());
+        let stride = self.list_stride(elem);
+        let a = self.alloc_val();
+        self.push_instr(Instr::GetElemPtr { dest: a, base: Val::Local(data), index: Val::Local(len), elem_size: stride, result_ty: pty.clone() });
+        let len1 = self.alloc_val();
+        self.push_instr(Instr::BinOp { dest: len1, op: BinOp::Add, lhs: Val::Local(len), rhs: Constant::uint(1), ty: u64t.clone() });
+        self.push_instr(Instr::Store { val: Val::Local(len1), ptr: lenp });
+        let plain = matches!(elem, Type::Int { .. } | Type::Bool | Type::Float32 | Type::Float64 | Type::Float80)
+            || (matches!(elem, Type::Pointer(_)) && !self.lowerer.managed_value_type(elem)
+                && !super::types::is_tuple(elem) && !super::types::is_weak_ref(elem));
+        if !plain {
+            self.push_instr(Instr::MemSet { dst: Val::Local(a), val: Constant::zero(), size: stride, align: 1 });
+        }
+        self.push_instr(Instr::Store { val: Val::Local(a), ptr: Val::Local(out) });
+        self.set_terminator(Terminator::Jump(join_bb));
+
+        self.switch_to_block(slow_bb);
+        let f = self.list_runtime_fn("__sic_vec_append");
+        let slot = self.alloc_val();
+        self.push_instr(Instr::Call { dest: Some(slot), func: f, args: vec![l.clone()], ret_ty: Type::void_ptr() });
+        let s = self.coerce(Val::Local(slot), &pty)?;
+        self.push_instr(Instr::Store { val: s, ptr: Val::Local(out) });
+        self.set_terminator(Terminator::Jump(join_bb));
+
+        self.switch_to_block(join_bb);
+        let r = self.alloc_val();
+        self.push_instr(Instr::Load { dest: r, ptr: Val::Local(out), ty: pty.clone() });
+        self.val_types.insert(r.0, pty);
+        Ok(Val::Local(r))
+    }
+
+    /// Store `val` into the list element at `addr` (a new, zeroed one for `add`):
+    /// as an assignment to a `T` place does, owning what it should. A weak handle
+    /// (`list<weak<…>>`) takes a weak count, and lets go of the one it replaces.
+    fn store_list_elem(&mut self, addr: Val, elem: &Type, base: &Expr, val: &Expr, sp: &crate::lexer::Span, fresh: bool) -> Result<()> {
+        if super::types::is_weak_ref(elem) {
+            let inner = super::types::weak_ref_inner(elem, self.ptr_size());
+            let handle = self.lower_expr(val)?;
+            let handle = self.coerce(handle, &Type::void_ptr())?;
+            self.container_weak_op(handle.clone(), &inner, true)?;
+            if !fresh {
+                let old = self.alloc_val();
+                self.push_instr(Instr::Load { dest: old, ptr: addr.clone(), ty: Type::void_ptr() });
+                self.container_weak_op(Val::Local(old), &inner, false)?;
+            }
+            self.push_instr(Instr::Store { val: handle, ptr: addr });
+            return Ok(());
+        }
+        // A new element is zeroed memory, not a value: what releasing a value
+        // would do to it (run a destructor, free a number's block) must not run.
+        // Those types are initialized; the rest assign (releasing a zero string,
+        // handle or `any` does nothing).
+        if fresh && self.init_list_elem(addr.clone(), elem, val)? { return Ok(()); }
+        // The element as the assignment's target: `l[0]` stands for it in what
+        // the assignment reports.
+        let lhs = Expr::new(ExprKind::Index { base: Box::new(base.clone()),
+            index: Box::new(Expr::new(ExprKind::IntLit(0, false), sp.clone())) }, sp.clone());
+        self.assign_lvalue(LValue::plain(addr, elem.clone()), None, &lhs, val)?;
         Ok(())
     }
 
-    /// `l[i]` read.
-    pub(crate) fn lower_list_get(&mut self, base: &Expr, index: &Expr, sp: &crate::lexer::Span) -> Result<Val> {
-        let elem = self.list_elem_of(base);
-        let l = self.list_handle(base)?;
-        let iv = self.lower_expr(index)?;
-        let iv = self.coerce(iv, &Type::u64())?;
-        let ot = self.dict_out_slot();
-        let os = self.dict_out_slot();
-        let f = self.list_runtime_fn("__sic_list_get");
-        let found = self.alloc_val();
-        self.push_instr(Instr::Call { dest: Some(found), func: f, args: vec![l, iv, ot.clone(), os.clone()], ret_ty: Type::i32() });
-        self.container_read_value(ot, os, &elem, Some(Val::Local(found)), sp)
+    /// Initialize the new (zeroed) list element at `addr` with `val`, for the
+    /// element types whose assignment would release the zero first: a struct with
+    /// a destructor, an enum owning its payload, a `bigint` / `fixed`. The element
+    /// owns its copy (a temporary moves in), as a local initialized from `val`
+    /// does. False for another type (the caller assigns).
+    fn init_list_elem(&mut self, addr: Val, v: &Type, val: &Expr) -> Result<bool> {
+        if !self.is_sic() { return Ok(false); }
+        // A string element owns its bytes: a copy in a block of its own (the value
+        // may be a view of a buffer that changes, as `readdir`'s name does).
+        if super::types::is_sic_string(v) {
+            let (data, size) = self.string_operand_parts(val)?;
+            let owned = self.emit_dict_owned_string(data, size)?;
+            let n = self.coerce(Constant::int(v.size_of(self.ptr_size()) as i64), &Type::i64())?;
+            let src = self.coerce(owned, &Type::void_ptr())?;
+            self.emit_memcpy(addr, src, n)?;
+            return Ok(true);
+        }
+        if super::types::is_bigint(v) || super::types::is_fixed(v) {
+            let mut p = self.lower_expr(val)?;
+            self.build_bignum_arg(&mut p, v, val)?;
+            let clone = if super::types::is_fixed(v) { "__sic_rat_clone" } else { "__sic_bi_clone" };
+            let c = self.emit_bigint_call(clone, vec![p], v.clone())?;
+            self.push_instr(Instr::Store { val: c, ptr: addr });
+            return Ok(true);
+        }
+        let is_struct = matches!(v, Type::Struct(_) | Type::Union(_))
+            && !super::types::is_sic_string(v) && !super::types::is_any(v);
+        if !is_struct { return Ok(false); }
+        let owned_enum = self.enum_is_managed(v);
+        let managed = owned_enum || matches!(v, Type::Struct(st)
+            if st.name.as_deref().is_some_and(|n| self.lowerer.struct_dtor.contains_key(n)));
+        if !managed { return Ok(false); }
+        let src = self.element_value_ptr(val, v)?;
+        let n = self.coerce(Constant::int(v.size_of(self.ptr_size()).max(1) as i64), &Type::i64())?;
+        if owned_enum {
+            // Move an owned temporary in; retain a copy of anything else.
+            self.share_counted_at(&src, v)?;
+            self.emit_memcpy(addr.clone(), src.clone(), n)?;
+            self.acquire_enum_value(addr, v, val)?;
+        } else {
+            if !super::func::is_fresh_struct_expr(val) { self.share_counted_at(&src, v)?; }
+            self.emit_memcpy(addr.clone(), src.clone(), n)?;
+            if super::func::is_fresh_struct_expr(val) {
+                self.take_struct_temp(&src);
+            } else {
+                self.retain_struct_owned_fields(addr, v)?;
+            }
+        }
+        Ok(true)
     }
 
-    /// `l.pop()` of a struct element: moved out of its box into a temporary, as a
-    /// function's struct result is, so a destructor runs once, for the new owner.
+    /// `l[i]` read.
+    pub(crate) fn lower_list_get(&mut self, base: &Expr, index: &Expr, _sp: &crate::lexer::Span) -> Result<Val> {
+        let (a, elem) = self.list_elem_addr(base, index)?;
+        self.list_elem_value(a, &elem)
+    }
+
+    /// `l.pop()` of a struct element: moved out of the list into a temporary, as
+    /// a function's struct result is, so a destructor runs once, for the new owner.
     pub(crate) fn lower_list_pop_struct(&mut self, base: &Expr, elem: &Type) -> Result<Val> {
         let elem = &super::types::resolve_aggregate(elem, &self.lowerer.struct_types);
-        let l = self.list_handle(base)?;
-        let len_f = self.list_runtime_fn("__sic_list_len");
-        let len = self.alloc_val();
-        self.push_instr(Instr::Call { dest: Some(len), func: len_f, args: vec![l.clone()], ret_ty: Type::u64() });
-        self.val_types.insert(len.0, Type::u64());
+        let len = self.list_len_inline(base)?;
         let last = self.alloc_val();
-        self.push_instr(Instr::BinOp { dest: last, op: BinOp::Sub, lhs: Val::Local(len), rhs: Constant::int(1), ty: Type::u64() });
-        let (ot, os) = (self.dict_out_slot(), self.dict_out_slot());
-        let get = self.list_runtime_fn("__sic_list_get");
-        let found = self.alloc_val();
-        self.push_instr(Instr::Call { dest: Some(found), func: get, args: vec![l.clone(), Val::Local(last), ot.clone(), os.clone()], ret_ty: Type::i32() });
-        // The box, or on an empty list a zero value (a tagged enum's read has no
-        // such fallback, so it is made here for all).
+        self.push_instr(Instr::BinOp { dest: last, op: BinOp::Sub, lhs: len, rhs: Constant::int(1), ty: Type::u64() });
+        self.val_types.insert(last.0, Type::u64());
+        let hdr = self.list_header(base)?;
+        let (a, _) = self.list_elem_addr_at(base, hdr, Val::Local(last))?;
         let tmp = self.alloc_val();
         self.push_instr(Instr::Alloca { dest: tmp, ty: elem.clone(), align: None });
         self.val_types.insert(tmp.0, elem.clone());
         let size = elem.size_of(self.ptr_size());
-        self.push_instr(Instr::MemSet { dst: Val::Local(tmp), val: Constant::zero(), size, align: elem.align_of(self.ptr_size()) });
-        let word = self.alloc_val();
-        self.push_instr(Instr::Load { dest: word, ptr: os, ty: Type::u64() });
-        self.val_types.insert(word.0, Type::u64());
-        let box_ptr = self.coerce(Val::Local(word), &Type::void_ptr())?;
-        let fallback = self.coerce(Val::Local(tmp), &Type::void_ptr())?;
-        let src = self.alloc_val();
-        self.push_instr(Instr::Select { dest: src, cond: Val::Local(found), on_true: box_ptr, on_false: fallback, ty: Type::void_ptr() });
-        self.val_types.insert(src.0, Type::void_ptr());
         let n = self.coerce(Constant::int(size as i64), &Type::i64())?;
-        self.emit_memcpy(Val::Local(tmp), Val::Local(src), n)?;
-        let take = self.list_runtime_fn("__sic_list_take_last");
+        let src = self.coerce(a, &Type::void_ptr())?;
+        self.emit_memcpy(Val::Local(tmp), src, n)?;
+        let l = self.list_handle(base)?;
+        let l = self.coerce(l, &Type::void_ptr())?;
+        let take = self.list_runtime_fn("__sic_vec_take_last");
         self.push_instr(Instr::Call { dest: None, func: take, args: vec![l], ret_ty: Type::Void });
         self.register_struct_temp(&Val::Local(tmp), elem);
         Ok(Val::Local(tmp))
     }
 
-    /// `l[i] = x`.
-    pub(crate) fn lower_list_set(&mut self, base: &Expr, index: &Expr, val: &Expr, _sp: &crate::lexer::Span) -> Result<()> {
-        self.check_closure_escape(val, "stored in a container")?;
-        self.container_tuple_shape(base, val, false)?;
+    /// `l[i] = x` on a `list<weak<…>>` or a `list<string>` (other element types
+    /// assign through the element's lvalue): a weak count; a string's own copy of
+    /// the bytes (made before the old string goes: `l[i] = l[i]`).
+    pub(crate) fn lower_list_set_owned(&mut self, base: &Expr, index: &Expr, val: &Expr, sp: &crate::lexer::Span) -> Result<()> {
         let elem = self.list_elem_of(base);
-        let l = self.list_handle(base)?;
-        let iv = self.lower_expr(index)?;
-        let iv = self.coerce(iv, &Type::u64())?;
-        let (vty, vslot, vowned) = self.container_box_value(val, &elem)?;
-        let f = self.list_runtime_fn("__sic_list_set");
-        self.push_instr(Instr::Call { dest: None, func: f, args: vec![l, iv, vty, vslot, vowned], ret_ty: Type::Void });
-        Ok(())
+        if super::types::is_sic_string(&elem) {
+            let (data, size) = self.string_operand_parts(val)?;
+            let owned = self.emit_dict_owned_string(data, size)?;
+            let (a, _) = self.list_elem_addr(base, index)?;
+            self.release_string_at(&a)?;
+            let n = self.coerce(Constant::int(elem.size_of(self.ptr_size()) as i64), &Type::i64())?;
+            let src = self.coerce(owned, &Type::void_ptr())?;
+            return self.emit_memcpy(a, src, n);
+        }
+        let (a, elem) = self.list_elem_addr(base, index)?;
+        self.store_list_elem(a, &elem, base, val, sp, false)
     }
 
     /// sic `.keys` / `.values` on a container (sic.md §"Iterators"): materialize a
@@ -2603,8 +2739,21 @@ impl<'m> FuncCtx<'m> {
             else if super::types::is_sic_string(&k) { ("__sic_dict_keys_string", k) }
             else { ("__sic_dict_keys_scalar", k) }
         } else if is_list {
-            if want_values { ("__sic_list_values", self.list_elem_of(base)) }
-            else { ("__sic_list_keys", Type::Int { bits: self.ptr_size() * 8, signed: false }) }
+            // A list's `.values` is the list itself (one more owner): a range-`for`
+            // over it is a loop over the elements.
+            if want_values {
+                let h = self.list_handle(base)?;
+                let lty = super::types::list_type(&self.list_elem_of(base));
+                let hv = self.coerce(h.clone(), &Type::void_ptr())?;
+                let rf = self.list_runtime_fn("__sic_vec_retain");
+                self.push_instr(Instr::Call { dest: None, func: rf, args: vec![hv], ret_ty: Type::Void });
+                let r = self.alloc_val();
+                self.push_instr(Instr::Cast { dest: r, op: CastOp::BitCast, val: h, to_ty: lty.clone() });
+                self.val_types.insert(r.0, lty);
+                self.list_temps.push(Val::Local(r));
+                return Ok(Val::Local(r));
+            }
+            ("__sic_vec_keys", Type::Int { bits: self.ptr_size() * 8, signed: false })
         } else {
             return Err(CompileError::at(
                 format!("`.{}` needs a dict, set, or list", if want_values { "values" } else { "keys" }),
@@ -2614,9 +2763,32 @@ impl<'m> FuncCtx<'m> {
         // runtime family (same as the dict branch above).
         let handle = if is_dict || is_set { self.dict_handle(base)? } else { self.list_handle(base)? };
         let lty = super::types::list_type(&elem);
-        let f = if is_dict || is_set { self.dict_runtime_fn(fname) } else { self.list_runtime_fn(fname) };
+        let relem = super::types::resolve_aggregate(&elem, &self.lowerer.struct_types);
+        let esize = self.coerce(Constant::uint(self.list_stride(&relem)), &Type::u64())?;
+        // A dict's list is made of its values or keys, taken out of their boxes.
+        let (f, args) = match fname {
+            "__sic_dict_values" => {
+                let how = if super::types::is_any(&relem) { 2 }
+                    else if super::types::is_sic_string(&relem) || matches!(relem, Type::Struct(_) | Type::Union(_)) { 1 }
+                    else { 0 };
+                let how = self.coerce(Constant::int(how), &Type::i32())?;
+                let ti = self.list_elem_info(&relem)?;
+                let f = self.list_runtime_fn_sig(fname, vec![Type::void_ptr(), Type::u64(), Type::i32(), Type::void_ptr()], Type::void_ptr());
+                (f, vec![handle, esize, how, ti])
+            }
+            "__sic_dict_keys_scalar" => {
+                let f = self.list_runtime_fn_sig(fname, vec![Type::void_ptr(), Type::u64()], Type::void_ptr());
+                (f, vec![handle, esize])
+            }
+            "__sic_dict_keys_string" => {
+                let ti = self.list_elem_info(&relem)?;
+                let f = self.list_runtime_fn_sig(fname, vec![Type::void_ptr(), Type::void_ptr()], Type::void_ptr());
+                (f, vec![handle, ti])
+            }
+            _ => (self.list_runtime_fn(fname), vec![handle]),
+        };
         let r = self.alloc_val();
-        self.push_instr(Instr::Call { dest: Some(r), func: f, args: vec![handle], ret_ty: lty.clone() });
+        self.push_instr(Instr::Call { dest: Some(r), func: f, args, ret_ty: lty.clone() });
         self.val_types.insert(r.0, lty.clone());
         self.list_temps.push(Val::Local(r));
         Ok(Val::Local(r))
@@ -2656,13 +2828,147 @@ impl<'m> FuncCtx<'m> {
         }
     }
 
-    /// Create a fresh empty list handle (`list<T> l;` auto-init).
+    /// Create a fresh empty list handle (`list<T> l;` auto-init): its elements'
+    /// size, and the element type's info (how the runtime releases and clones
+    /// one), or none for a type that owns nothing.
     pub(crate) fn lower_list_new(&mut self, lty: &Type) -> Result<Val> {
-        let f = self.list_runtime_fn("__sic_list_new");
+        let elem = super::types::resolve_aggregate(&super::types::list_elem(lty, self.ptr_size()), &self.lowerer.struct_types);
+        let esize = self.coerce(Constant::uint(self.list_stride(&elem)), &Type::u64())?;
+        let ti = self.list_elem_info(&elem)?;
+        let f = self.list_runtime_fn("__sic_vec_new");
         let d = self.alloc_val();
-        self.push_instr(Instr::Call { dest: Some(d), func: f, args: vec![], ret_ty: lty.clone() });
+        self.push_instr(Instr::Call { dest: Some(d), func: f, args: vec![esize, ti], ret_ty: lty.clone() });
         self.val_types.insert(d.0, lty.clone());
         Ok(Val::Local(d))
+    }
+
+    /// The bytes one element of a `list<elem>` takes: its size, rounded up to
+    /// its alignment (an array's stride).
+    pub(crate) fn list_stride(&self, elem: &Type) -> u64 {
+        let ps = self.ptr_size();
+        let (size, align) = (elem.size_of(ps).max(1), elem.align_of(ps).max(1) as u64);
+        size.div_ceil(align) * align
+    }
+
+    /// The element type info a list (or a `.values` list) is made with: null for a
+    /// type with nothing to own or copy, a weak handle's from the runtime.
+    pub(crate) fn list_elem_info(&mut self, elem: &Type) -> Result<Val> {
+        if super::types::is_weak_ref(elem) {
+            let inner = super::types::weak_ref_inner(elem, self.ptr_size());
+            let is_dict = super::types::is_dict(&inner) || super::types::is_set(&inner);
+            let f = self.list_runtime_fn_sig("__sic_vec_weak_info", vec![Type::i32()], Type::void_ptr());
+            let r = self.alloc_val();
+            let k = self.coerce(Constant::int(is_dict as i64), &Type::i32())?;
+            self.push_instr(Instr::Call { dest: Some(r), func: f, args: vec![k], ret_ty: Type::void_ptr() });
+            self.val_types.insert(r.0, Type::void_ptr());
+            return Ok(Val::Local(r));
+        }
+        let plain = matches!(elem, Type::Int { .. } | Type::Bool | Type::Float32 | Type::Float64 | Type::Float80)
+            || (matches!(elem, Type::Pointer(_)) && !self.lowerer.managed_value_type(elem)
+                && !super::types::is_tuple(elem) && !super::types::is_closure(elem));
+        if plain { return self.coerce(Constant::zero(), &Type::void_ptr()); }
+        let ti = self.lower_type_value(elem);
+        self.coerce(ti, &Type::void_ptr())
+    }
+
+    /// Declare a runtime function with this signature, if absent.
+    fn list_runtime_fn_sig(&mut self, name: &str, params: Vec<Type>, ret: Type) -> FuncRef {
+        if let Some(fr) = self.lowerer.module.func_ref_by_name(name) { return fr; }
+        let sig = super::build_fn_sig(ret, params, false, self.ptr_size());
+        self.lowerer.module.add_extern(sic_ir::ExternFunc { name: name.to_string(), sig })
+    }
+
+    /// The list handle of `base`, or an empty list's when it is NULL (a container
+    /// no declaration created): the list's header to read `data` and `len` from.
+    fn list_header(&mut self, base: &Expr) -> Result<Val> {
+        let h = self.list_handle(base)?;
+        let h = self.coerce(h, &Type::void_ptr())?;
+        let empty = self.empty_list_header();
+        let is_null = self.alloc_val();
+        self.push_instr(Instr::Cmp { dest: is_null, op: CmpOp::IEq, lhs: h.clone(), rhs: Constant::zero(), ty: Type::void_ptr() });
+        let hdr = self.alloc_val();
+        self.push_instr(Instr::Select { dest: hdr, cond: Val::Local(is_null), on_true: empty, on_false: h, ty: Type::void_ptr() });
+        self.val_types.insert(hdr.0, Type::void_ptr());
+        Ok(Val::Local(hdr))
+    }
+
+    /// An empty list's header (a zeroed, unit-local global): what a NULL handle reads as.
+    fn empty_list_header(&mut self) -> Val {
+        let name = "__sic_vec_empty";
+        let g = match self.lowerer.globals_map.get(name) {
+            Some((_, g)) => *g,
+            None => {
+                let ty = Type::Array { elem: Box::new(Type::u64()), len: 8 };
+                let g = self.lowerer.module.add_global(sic_ir::Global {
+                    name: name.to_string(), ty: ty.clone(), init: None,
+                    linkage: sic_ir::Linkage::Internal, constant: false, thread_local: false, align: None,
+                });
+                self.lowerer.globals_map.insert(name.to_string(), (ty, g));
+                g
+            }
+        };
+        let a = self.alloc_val();
+        self.push_instr(Instr::Cast { dest: a, op: CastOp::BitCast, val: Val::Global(g), to_ty: Type::void_ptr() });
+        self.val_types.insert(a.0, Type::void_ptr());
+        Val::Local(a)
+    }
+
+    /// A list's length, inline (a NULL handle is empty).
+    pub(crate) fn list_len_inline(&mut self, base: &Expr) -> Result<Val> {
+        let hdr = self.list_header(base)?;
+        let lenp = self.alloc_val();
+        self.push_instr(Instr::GetElemPtr { dest: lenp, base: hdr, index: Constant::int(8), elem_size: 1, result_ty: Type::char_ptr() });
+        let len = self.alloc_val();
+        self.push_instr(Instr::Load { dest: len, ptr: Val::Local(lenp), ty: Type::u64() });
+        self.val_types.insert(len.0, Type::u64());
+        Ok(Val::Local(len))
+    }
+
+    /// The address of `l[index]`, after the bounds check every index has (the
+    /// array one), and the element type. Inline: no runtime call.
+    pub(crate) fn list_elem_addr(&mut self, base: &Expr, index: &Expr) -> Result<(Val, Type)> {
+        let hdr = self.list_header(base)?;
+        let iv = self.lower_expr(index)?;
+        self.list_elem_addr_at(base, hdr, iv)
+    }
+
+    /// `list_elem_addr` for an index already computed, `hdr` the list's header.
+    fn list_elem_addr_at(&mut self, base: &Expr, hdr: Val, iv: Val) -> Result<(Val, Type)> {
+        let elem = self.list_elem_of(base);
+        let iv = self.coerce(iv, &Type::u64())?;
+        let lenp = self.alloc_val();
+        self.push_instr(Instr::GetElemPtr { dest: lenp, base: hdr.clone(), index: Constant::int(8), elem_size: 1, result_ty: Type::char_ptr() });
+        let len = self.alloc_val();
+        self.push_instr(Instr::Load { dest: len, ptr: Val::Local(lenp), ty: Type::u64() });
+        self.val_types.insert(len.0, Type::u64());
+        self.emit_index_below(iv.clone(), Val::Local(len))?;
+        let data = self.alloc_val();
+        self.push_instr(Instr::Load { dest: data, ptr: hdr, ty: Type::char_ptr() });
+        self.val_types.insert(data.0, Type::char_ptr());
+        let stride = self.list_stride(&elem);
+        let a = self.alloc_val();
+        let pty = Type::Pointer(Box::new(elem.clone()));
+        self.push_instr(Instr::GetElemPtr { dest: a, base: Val::Local(data), index: iv, elem_size: stride, result_ty: pty.clone() });
+        self.val_types.insert(a.0, pty);
+        Ok((Val::Local(a), elem))
+    }
+
+    /// A list element's value, read at its address: an aggregate (a string, a
+    /// struct, an `any`) by its address, as every container read gives it; any
+    /// other type loaded.
+    fn list_elem_value(&mut self, addr: Val, elem: &Type) -> Result<Val> {
+        if super::types::is_sic_string(elem) || super::types::is_any(elem)
+            || matches!(elem, Type::Struct(_) | Type::Union(_) | Type::Array { .. })
+        {
+            let dest = self.alloc_val();
+            self.push_instr(Instr::Cast { dest, op: CastOp::BitCast, val: addr, to_ty: Type::void_ptr() });
+            self.val_types.insert(dest.0, elem.clone());
+            return Ok(Val::Local(dest));
+        }
+        let dest = self.alloc_val();
+        self.push_instr(Instr::Load { dest, ptr: addr, ty: elem.clone() });
+        self.val_types.insert(dest.0, elem.clone());
+        Ok(Val::Local(dest))
     }
 
     /// The `(key, value)` types of a dict subscript base (defaults to any/any).
@@ -3281,7 +3587,7 @@ impl<'m> FuncCtx<'m> {
         let f = if super::types::is_dict(ty) || super::types::is_set(ty) {
             self.dict_runtime_fn("__sic_dict_retain")
         } else if super::types::is_list(ty) {
-            self.list_runtime_fn("__sic_list_retain")
+            self.list_runtime_fn("__sic_vec_retain")
         } else {
             return Ok(());
         };
@@ -3297,7 +3603,7 @@ impl<'m> FuncCtx<'m> {
         let f = if super::types::is_dict(ty) || super::types::is_set(ty) {
             self.dict_runtime_fn("__sic_dict_free")
         } else if super::types::is_list(ty) {
-            self.list_runtime_fn("__sic_list_free")
+            self.list_runtime_fn("__sic_vec_free")
         } else {
             return Ok(());
         };
@@ -3329,8 +3635,8 @@ impl<'m> FuncCtx<'m> {
         let name = match (is_dict, retain) {
             (true, true) => "__sic_dict_weak_retain",
             (true, false) => "__sic_dict_weak_release",
-            (false, true) => "__sic_list_weak_retain",
-            (false, false) => "__sic_list_weak_release",
+            (false, true) => "__sic_vec_weak_retain",
+            (false, false) => "__sic_vec_weak_release",
         };
         let f = if is_dict { self.dict_runtime_fn(name) } else { self.list_runtime_fn(name) };
         let h = self.coerce(handle, &Type::void_ptr())?;
@@ -6775,9 +7081,10 @@ impl<'m> FuncCtx<'m> {
         // sic `list[i] = value` (sic.md §"List") / `dict[key] = value` (sic.md §"Dict").
         if op.is_none() && self.is_sic() {
             if let ExprKind::Index { base, index } = &lhs.kind {
-                if matches!(self.infer_expr_type(base), Ok(t) if super::types::is_list(&t)
-                    || matches!(&t, Type::Pointer(i) if super::types::is_list(i))) {
-                    self.lower_list_set(base, index, rhs, &lhs.span)?;
+                if matches!(self.infer_expr_type(base), Ok(t) if (super::types::is_list(&t)
+                    || matches!(&t, Type::Pointer(i) if super::types::is_list(i)))
+                    && { let e = self.list_elem_of_ty(&t); super::types::is_weak_ref(&e) || super::types::is_sic_string(&e) }) {
+                    self.lower_list_set_owned(base, index, rhs, &lhs.span)?;
                     return Ok(Constant::zero());
                 }
                 if matches!(self.infer_expr_type(base), Ok(t) if super::types::is_dict(&t)
@@ -6814,7 +7121,14 @@ impl<'m> FuncCtx<'m> {
         }
 
         let lv = self.lower_lvalue(lhs)?;
+        self.assign_lvalue(lv, op, lhs, rhs)
+    }
 
+    /// The assignment `lhs op= rhs` into `lv`, the place `lhs` names (a list's
+    /// `add` stores into a new element through it: there `lhs` only stands for
+    /// the element). Every type's ownership is here: what the place held is
+    /// released, the value is retained or moved in.
+    pub(crate) fn assign_lvalue(&mut self, lv: LValue, op: Option<BinOpKind>, lhs: &Expr, rhs: &Expr) -> Result<Val> {
         // sic `u8char` from an integer (`d = c + 1;`, `d = 'x';`) or a compound
         // assignment (`d += 1;`): compute the code point and store it into `cp`.
         if self.is_sic() && super::types::is_u8char(&lv.ty)
@@ -7277,6 +7591,14 @@ impl<'m> FuncCtx<'m> {
                         }
                     }
                 }
+                // A list element moves when the list grows: its address can't be
+                // kept (sic.md §"List"). In-place use (`l[i].f = 3`) needs none.
+                if self.is_sic() && self.is_in_list_elem(inner) {
+                    return Err(CompileError::at(
+                        "cannot take the address of a list element: it moves when the list grows \
+                         (use it in place, `l[i].f = …`, or copy it out)".to_string(),
+                        inner.span.file.clone(), inner.span.line, inner.span.col));
+                }
                 // Remember the escape: a call may now change this variable.
                 if let ExprKind::Ident(n) = &inner.kind { self.addr_taken.insert(n.clone()); }
                 let lv = self.lvalue_addr(inner)?;
@@ -7572,7 +7894,11 @@ impl<'m> FuncCtx<'m> {
         let t = self.infer_expr_type(base).ok()?;
         let inner = match &t { Type::Pointer(i) => i.as_ref().clone(), _ => t.clone() };
         if super::types::is_dict(&t) || super::types::is_dict(&inner) { return Some(true); }
-        if super::types::is_list(&t) || super::types::is_list(&inner) { return Some(false); }
+        // A list element is a place (its address): `l[i] op= v` is the lvalue's,
+        // except a weak handle's.
+        if (super::types::is_list(&t) || super::types::is_list(&inner)) && super::types::is_weak_ref(&self.list_elem_of_ty(&t)) {
+            return Some(false);
+        }
         None
     }
 
@@ -7592,7 +7918,7 @@ impl<'m> FuncCtx<'m> {
         if self.container_elem(lhs) == Some(true) {
             self.lower_dict_set(base, index, &combined, &lhs.span)
         } else {
-            self.lower_list_set(base, index, &combined, &lhs.span)
+            self.lower_list_set_owned(base, index, &combined, &lhs.span)
         }
     }
 

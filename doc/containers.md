@@ -61,9 +61,28 @@ xs[1] = 99;                   // update in place
 usize n = xs.size;            // element count (also .length)
 ```
 
-Elements are owned by the list — string and struct elements are copied and freed
-with it (and reclaimed when overwritten via `l[i] = …`). `l[i].field` and `l[i][j]`
-work for aggregate elements.
+A list holds its elements themselves, back to back, as an array does: a `list<u8>`
+takes a byte an element, and reading or writing `l[i]` is as fast as an array's.
+A plain `list` is the same array of `any` elements. The elements are owned by the
+list: a string or struct element is the list's own copy, released when it is
+overwritten (`l[i] = …`) or the list goes.
+
+An element is used in place:
+
+```sic
+list<point> ps;
+ps.add(p);
+ps[0].x = 3;                  // the element itself, no copy
+ps[0].x++;
+ps[0].move(2);                // a method on the element
+```
+
+- **An index out of range is a bounds error,** as an array's: it stops the
+  program. `pop()` of an empty list is one too.
+- **An element has no address to keep:** `&l[i]` is a compile error, as the
+  element moves when the list grows. Use it in place, or copy it out.
+- **`.values` of a list is the list itself.** A range-`for` over it loops over
+  the elements; a list that changes length inside that loop stops the program.
 
 ## `set<T>` — hash set
 

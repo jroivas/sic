@@ -1127,7 +1127,7 @@ impl Lowerer {
             // Hard error on version / triple mismatch (no source fallback).
             if manifest.version != crate::module_manifest::MANIFEST_VERSION {
                 return Err(CompileError::at(
-                    format!("module '{}' manifest version {} != supported {}",
+                    format!("module '{}' manifest version {} != supported {}: rebuild the module with this sic",
                         module, manifest.version, crate::module_manifest::MANIFEST_VERSION),
                     span.file.clone(), span.line, span.col,
                 ));

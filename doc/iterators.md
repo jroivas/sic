@@ -87,8 +87,12 @@ for (tuple kv : ages) { string k = kv[0]; int v = kv[1]; }
 for (int v : ages.values) { … }
 
 list<int> xs;
-for (int v : xs.values) { … }
+for (int v : xs.values) { … }   // the list itself: don't add to it here
 ```
+
+A list's `.values` is the list, not a copy: a loop over it sees each element in
+place, and a list that changes length during the loop stops the program
+("list changed during iteration").
 
 ### Strings → code points
 

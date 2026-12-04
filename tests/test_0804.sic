@@ -1,0 +1,10 @@
+// The address of a list element can't be taken (sic.md §"List"): the element
+// moves when the list grows. It compiled, and writing through it crashed.
+int main()
+{
+    list<int> l;
+    l.add(1);
+    int *p = &l[0];
+    *p = 7;
+    return l[0];
+}
