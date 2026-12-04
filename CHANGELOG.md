@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+0.4.0 is the compiler written in SIC, in `sic/` (see
+[sic/PLAN.md](sic/PLAN.md)). `siccomp/`, the 0.3 compiler, builds it.
+Until it is whole, `sic/build.sh` builds franken-SIC: siccomp's driver with
+the parts written so far in SIC (`SIC_PARTS`, `sic -print-parts`).
+
+### The compiler in SIC
+
+- The lexer (`sic/lexer`) is in SIC and is franken's by default (`--version`:
+  `CLpiobd`). Its tokens are the Rust lexer's on every test, c-testsuite and
+  the SQLite amalgamation (`sic/tests/diff-lexer.sh`), and QEMU and Linux
+  build with it; it is as fast. Identifiers outside ASCII follow C11's
+  Annex D, as GCC and Clang do ([sic/DIFFERENCES.md](sic/DIFFERENCES.md)).
+
 ## 0.3.1 (2026-12-02)
 
 Fixes, and what the compiler written in SIC (0.4, `sic/`) needs from the 0.3

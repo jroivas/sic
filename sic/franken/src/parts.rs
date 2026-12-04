@@ -15,7 +15,7 @@ pub struct Part {
 /// When a part comes, its `built` is `cfg!(sic_<name>)` (build.rs's PARTS lists
 /// it) and `stages` puts its function in.
 pub const PARTS: &[Part] = &[
-    Part { name: "lexer", letter: 'l', built: cfg!(sic_lexer), default: false },
+    Part { name: "lexer", letter: 'l', built: cfg!(sic_lexer), default: true },
     Part { name: "parser", letter: 'p', built: false, default: false },
     Part { name: "lower", letter: 'i', built: false, default: false },
     Part { name: "opt", letter: 'o', built: false, default: false },

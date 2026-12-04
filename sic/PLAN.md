@@ -276,9 +276,10 @@ from its own location.
      instructions as the Rust lexer (424 M against 431 M), and takes as long.
      Of that, the SIC lexing is about 200 M instructions, Rust's about 270 M,
      and the rest is building the Rust tokens.
-   - **Tests:** sic/check.sh passes with `SIC_PARTS=lexer`. QEMU and kernel
-     builds with it are still to run.
-   - **Then:** the lexer joins the default set, and 0.4.0's CHANGELOG starts.
+   - **Tests:** done. sic/check.sh passes with `SIC_PARTS=lexer`, and so do
+     QEMU and kernel builds (2026-12-04).
+   - **Then:** done. The lexer is in franken's default set (franken is
+     `CLpiobd`), and 0.4.0's CHANGELOG has started.
 
 ## Expected language gaps
 
