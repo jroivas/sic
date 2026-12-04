@@ -1,5 +1,5 @@
 // `l.pop()` removes the last element and returns it, moved out: whatever the element
-// owns goes with it, once. An empty list gives a zero value, as any read past the end.
+// owns goes with it, once. (An empty list's pop is out of range: test_0803.)
 extern int printf(char *f, ...);
 
 int alive = 0;
@@ -44,8 +44,8 @@ int main()
     while (a.length > 0) total += a.pop();
     check(total == 4950, 1);
 
-    // empty: a zero value, and the list stays usable
-    check(a.pop() == 0 && a.length == 0, 2);
+    // emptied, the list stays usable
+    check(a.length == 0, 2);
     a.add(7);
     check(a.pop() == 7, 3);
 
@@ -59,8 +59,7 @@ int main()
     auto u = s.pop();
     check(u == "xy", 5);
     string e = s.pop();
-    string z = s.pop();
-    check(e == "hello" && z.size == 0 && s.length == 0, 6);
+    check(e == "hello" && s.length == 0, 6);
 
     // result not used, and two in one call, in order
     list<string> s2;
@@ -107,7 +106,7 @@ int main()
     pt p1;
     p1.x = 4;
     ps.add(p1);
-    check(ps.pop().x == 4 && ps.length == 0 && ps.pop().x == 0, 19);
+    check(ps.pop().x == 4 && ps.length == 0, 19);
     list<sv> svs;
     sv s1;
     s1.s = "st" + "ruct";

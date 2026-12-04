@@ -145,7 +145,7 @@ impl<'m> FuncCtx<'m> {
         }
         // A container copies each element by the element type (its type-info,
         // which an `any` element carries itself); a tuple by its shape.
-        let elem = if ty_::is_list(&rt) { Some(("__sic_list_clone", ty_::list_elem(&rt, ps))) }
+        let elem = if ty_::is_list(&rt) { Some(("__sic_vec_clone", ty_::list_elem(&rt, ps))) }
             else if ty_::is_dict(&rt) || ty_::is_set(&rt) {
                 Some(("__sic_dict_clone", ty_::dict_kv(&rt, ps).map(|(_, v)| v).unwrap_or_else(ty_::any_type)))
             } else { None };

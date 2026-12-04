@@ -91,9 +91,10 @@ Every object records what made it in `.comment`, and in DWARF's
 ## Module manifests
 
 A module's manifest (`module_<name>.smod`) starts with its format version,
-`sicmod 3`. The number changes on any incompatible change to the format, and sic
-refuses a manifest whose version it does not know: v2 added structs and unions,
-and v3 calling conventions (`ms_abi`).
+`sicmod 4`. The number changes on any incompatible change to the format, or to
+what a module's code shares with its users, and sic refuses a manifest whose
+version it does not know: v2 added structs and unions, v3 calling conventions
+(`ms_abi`), and v4 marks lists holding their elements unboxed (0.3.2).
 
 ## Releases, tags and branches
 

@@ -87,7 +87,7 @@ pub enum Cleanup {
     RatFree { slot: Val },
     /// sic `dict`: `__sic_dict_free` the handle held in `slot` at scope exit.
     DictFree { slot: Val },
-    /// sic `list`: `__sic_list_free` the handle held in `slot` at scope exit.
+    /// sic `list`: `__sic_vec_free` the handle held in `slot` at scope exit.
     ListFree { slot: Val },
     /// sic `any` local: if the `any` at `addr` wraps a refcounted `string` (e.g.
     /// read from a container), release that string's `rc` at scope exit
@@ -490,7 +490,7 @@ pub struct FuncCtx<'m> {
     /// va_dict during the call and never keeps it).
     pub va_dict_temps: Vec<Val>,
     /// sic `.keys`/`.values` (sic.md §"Iterators"): freshly-materialized `list`
-    /// handles, freed (`__sic_list_free`) at the end of the statement unless the
+    /// handles, freed (`__sic_vec_free`) at the end of the statement unless the
     /// value flows into a binding that takes ownership (`take_list_temp`).
     pub list_temps: Vec<Val>,
     /// sic freshly-produced `list`/`dict`/`set` handles (sic.md §"List"/§"Dict"):
@@ -1533,7 +1533,7 @@ impl<'m> FuncCtx<'m> {
             Cleanup::ListFree { slot } => {
                 let p = self.alloc_val();
                 self.push_instr(Instr::Load { dest: p, ptr: slot, ty: Type::void_ptr() });
-                let f = self.list_runtime_fn("__sic_list_free");
+                let f = self.list_runtime_fn("__sic_vec_free");
                 self.push_instr(Instr::Call { dest: None, func: f, args: vec![Val::Local(p)], ret_ty: Type::Void });
             }
             Cleanup::AnyRelease { addr } => { let _ = self.any_refcount_at(addr, false); }
@@ -1547,7 +1547,7 @@ impl<'m> FuncCtx<'m> {
             Cleanup::WeakRelease { slot, is_dict } => {
                 let p = self.alloc_val();
                 self.push_instr(Instr::Load { dest: p, ptr: slot, ty: Type::void_ptr() });
-                let name = if is_dict { "__sic_dict_weak_release" } else { "__sic_list_weak_release" };
+                let name = if is_dict { "__sic_dict_weak_release" } else { "__sic_vec_weak_release" };
                 let f = if is_dict { self.dict_runtime_fn(name) } else { self.list_runtime_fn(name) };
                 self.push_instr(Instr::Call { dest: None, func: f, args: vec![Val::Local(p)], ret_ty: Type::Void });
             }
@@ -3984,7 +3984,7 @@ impl<'m> FuncCtx<'m> {
                             self.weak_locals.insert(d.name.clone(), ty.clone());
                             let h = self.alloc_val();
                             self.push_instr(Instr::Load { dest: h, ptr: Val::Local(vid), ty: Type::void_ptr() });
-                            let name = if is_dict { "__sic_dict_weak_retain" } else { "__sic_list_weak_retain" };
+                            let name = if is_dict { "__sic_dict_weak_retain" } else { "__sic_vec_weak_retain" };
                             let rf = if is_dict { self.dict_runtime_fn(name) } else { self.list_runtime_fn(name) };
                             self.push_instr(Instr::Call { dest: None, func: rf, args: vec![Val::Local(h)], ret_ty: Type::Void });
                             self.register_scope_exit(Cleanup::WeakRelease { slot: Val::Local(vid), is_dict });
@@ -6558,6 +6558,18 @@ impl<'m> FuncCtx<'m> {
         };
         let field = |b: &Expr, n: &str, sp: &crate::lexer::Span| Expr { kind: ExprKind::Field { base: Box::new(b.clone()), name: n.to_string() }, span: sp.clone() };
         let index = |b: Expr, i: Expr, sp: &crate::lexer::Span| Expr { kind: ExprKind::Index { base: Box::new(b), index: Box::new(i) }, span: sp.clone() };
+        // A loop over a live list (sic.md §"List"): its length when the loop
+        // starts, `n`; a step that finds another length stops the program
+        // (`__sic_vec_changed`), as a change to a list while iterating it is.
+        let changed_check = |list: &Expr, n: &str, body: Stmt, sp: &crate::lexer::Span| -> Stmt {
+            let len = Expr { kind: ExprKind::Field { base: Box::new(list.clone()), name: "length".to_string() }, span: sp.clone() };
+            let differs = Expr { kind: ExprKind::BinOp { op: BinOpKind::Ne, lhs: Box::new(len),
+                rhs: Box::new(Expr { kind: ExprKind::Ident(n.to_string()), span: sp.clone() }) }, span: sp.clone() };
+            let call = Expr { kind: ExprKind::Call { func: Box::new(Expr { kind: ExprKind::Ident("__sic_vec_changed".to_string()), span: sp.clone() }), args: vec![] }, span: sp.clone() };
+            let stop = Stmt::If { cond: differs, then: Box::new(Stmt::Expr(call, sp.clone())), else_: None, span: sp.clone() };
+            Stmt::Block(vec![stop, body], sp.clone())
+        };
+        let is_list_ty = |t: &Type| super::types::is_list(t) || matches!(t, Type::Pointer(i) if super::types::is_list(i));
 
         let uid = self.gensym; self.gensym += 1;
         let iname = format!("__fe_i_{}", uid);
@@ -6598,8 +6610,18 @@ impl<'m> FuncCtx<'m> {
         if self.is_container_projection(iterable) {
             let pname = format!("__fe_proj_{}", uid);
             let proj_decl = auto_local(&pname, iterable.clone(), &sp);
-            let len = field(&ident(&pname), "length", &sp);
             let elem = index(ident(&pname), ident(&iname), &sp);
+            // A list's `.values` is the list itself: its length is fixed for the loop.
+            let live = matches!(&iterable.kind, ExprKind::Field { base, name } if name == "values"
+                && self.infer_expr_type(base).is_ok_and(|t| is_list_ty(&t)));
+            if live {
+                let nname = format!("__fe_n_{}", uid);
+                let n_decl = auto_local(&nname, field(&ident(&pname), "length", &sp), &sp);
+                let checked = changed_check(&ident(&pname), &nname, body.clone(), &sp);
+                let loop_ = counted(&iname, ty.clone(), ident(&nname), elem, checked, &sp);
+                return self.lower_stmt(&Stmt::Block(vec![proj_decl, n_decl, loop_], sp.clone()));
+            }
+            let len = field(&ident(&pname), "length", &sp);
             let loop_ = counted(&iname, ty.clone(), len, elem, body.clone(), &sp);
             return self.lower_stmt(&Stmt::Block(vec![proj_decl, loop_], sp.clone()));
         }
@@ -6660,13 +6682,15 @@ impl<'m> FuncCtx<'m> {
 
         // (2d) `list<T>` (sic.md §"List"): each step yields `tuple(index, value)`.
         if is_list {
-            let len = field(iterable, "length", &sp);
+            let nname = format!("__fe_n_{}", uid);
+            let n_decl = auto_local(&nname, field(iterable, "length", &sp), &sp);
             let iv = Expr { kind: ExprKind::TupleExpr(vec![
                 ident(&iname),
                 index(iterable.clone(), ident(&iname), &sp),
             ]), span: sp.clone() };
-            let loop_ = counted(&iname, ty.clone(), len, iv, body.clone(), &sp);
-            return self.lower_stmt(&loop_);
+            let checked = changed_check(iterable, &nname, body.clone(), &sp);
+            let loop_ = counted(&iname, ty.clone(), ident(&nname), iv, checked, &sp);
+            return self.lower_stmt(&Stmt::Block(vec![n_decl, loop_], sp.clone()));
         }
 
         // (3) string → its UTF-8 code points (`u8char`), via `.utf8` (a slice).

@@ -21,8 +21,8 @@ typedef struct __sic_elem_tinfo {
    which is co-prepended whenever a dict is used; the weak reference resolves to 0
    in a list-only program (which never stores a dict, so it is never called). */
 struct __sic_list;
-void __sic_list_free(struct __sic_list *);
-void __sic_list_weak_release(struct __sic_list *);
+void __sic_vec_free(struct __sic_list *);
+void __sic_vec_weak_release(struct __sic_list *);
 extern __attribute__((weak)) void __sic_dict_free(void *);
 /* A `bigint` / `fixed` element is its own copy (the bignum runtime, prepended
    whenever one is used). */
@@ -81,13 +81,13 @@ __attribute__((weak)) void __sic_box_free(unsigned long vslot, int vowned, unsig
         __sic_str_rc_release((unsigned long *)desc[2]);
     } else if (vowned == 3) {
         /* a nested `list`/`set-of-list` handle — release one reference */
-        __sic_list_free((struct __sic_list *)vslot);
+        __sic_vec_free((struct __sic_list *)vslot);
     } else if (vowned == 4) {
         /* a nested `dict`/`set` handle — release one reference */
         if (__sic_dict_free) __sic_dict_free((void *)vslot);
     } else if (vowned == 5) {
         /* a weak `list` element (`list<weak<list>>`) — drop the weak count only */
-        __sic_list_weak_release((struct __sic_list *)vslot);
+        __sic_vec_weak_release((struct __sic_list *)vslot);
     } else if (vowned == 6) {
         /* a weak `dict`/`set` element — drop the weak count only */
         if (__sic_dict_weak_release) __sic_dict_weak_release((void *)vslot);
@@ -140,45 +140,88 @@ __attribute__((weak)) void __sic_any_to_elem(const unsigned long *a, unsigned lo
     }
 }
 
-/* A growable list: parallel arrays of the same (type-info, slot, owned) element box
-   the dict runtime uses, so strings/structs are owned and freed identically. `rc`
-   is the reference count (sic.md §"List"): the handle is shared by retain and
-   released by `__sic_list_free`, freed only when the last owner drops it, so a
-   returned/captured list outlives the scope that created it. */
+/* A list (sic.md §"List"): its elements back to back, each `esize` bytes and
+   stored as a local of the element type is, so the compiler reads and writes
+   them in place. `ti` is the element type's info: how a list releases, clones
+   and retains its elements (null for a type that owns nothing). `rc` counts
+   the owners (the handle is shared by retain, freed by the last `free`), `wrc`
+   the weak references (sic.md §"Weak") plus one for all the owners. A list with
+   BORROWED in `flags` (dict's `.values`) owns no element. The compiler reads
+   `data` and `len` at their offsets, 0 and 8: keep them first. */
+enum { __SIC_VEC_BORROWED = 1 };   /* (the runtime is added after preprocessing: no #define) */
 typedef struct __sic_list {
-    unsigned long *vty;
-    unsigned long *vslot;
-    int *vowned;
+    unsigned char *data;
     unsigned long len;
     unsigned long cap;
-    unsigned long rc;    /* strong references (owners) */
-    unsigned long wrc;   /* weak references (sic.md §"Weak"): don't keep it alive */
-    /* Boxes of `any` elements popped: an `any` only borrows, so what it points at
-       stays until the list goes, as for one read with `l[i]`. */
-    unsigned long *retired;
-    int *retired_owned;
-    unsigned long *retired_ty;
-    unsigned long nretired;
+    unsigned long esize;
+    const __sic_elem_tinfo *ti;
+    unsigned long rc;
+    unsigned long wrc;
+    unsigned long flags;
 } __sic_list;
 
-__attribute__((weak)) __sic_list *__sic_list_new(void) {
+extern void *memset(void *, int, unsigned long);
+extern int dprintf(int fd, const char *fmt, ...);
+extern void abort(void);
+
+__attribute__((weak)) __sic_list *__sic_vec_new(unsigned long esize, const __sic_elem_tinfo *ti) {
     __sic_list *l = (__sic_list *)malloc(sizeof(__sic_list));
-    l->cap = 8;
+    l->data = 0;
     l->len = 0;
+    l->cap = 0;
+    l->esize = esize ? esize : 1;
+    l->ti = ti;
     l->rc = 1;
     l->wrc = 1;   /* the strong owners' one weak reference */
-    l->retired = 0;
-    l->retired_owned = 0;
-    l->retired_ty = 0;
-    l->nretired = 0;
-    l->vty = (unsigned long *)malloc(sizeof(unsigned long) * l->cap);
-    l->vslot = (unsigned long *)malloc(sizeof(unsigned long) * l->cap);
-    l->vowned = (int *)malloc(sizeof(int) * l->cap);
+    l->flags = 0;
     return l;
 }
 
+/* Room for `n` elements in all. */
+__attribute__((weak)) void __sic_vec_reserve(__sic_list *l, unsigned long n) {
+    if (!l || n <= l->cap) return;
+    unsigned long cap = l->cap < 8 ? 8 : l->cap;
+    while (cap < n) cap *= 2;
+    l->data = (unsigned char *)realloc(l->data, cap * l->esize);
+    l->cap = cap;
+}
+
+/* A new last element, zeroed (no value yet: the compiler stores one): its address. */
+__attribute__((weak)) void *__sic_vec_append(__sic_list *l) {
+    if (l->len == l->cap) __sic_vec_reserve(l, l->len + 1);
+    unsigned char *e = l->data + l->len * l->esize;
+    memset(e, 0, l->esize);
+    l->len++;
+    return e;
+}
+
+/* The list owns none of its elements (dict's `.values`, which borrows). */
+__attribute__((weak)) void __sic_vec_borrow(__sic_list *l) { l->flags |= __SIC_VEC_BORROWED; }
+
+/* An index out of range (sic.md §"List"): the bounds exception arrays raise. */
+__attribute__((weak)) void __sic_vec_out_of_range(unsigned long i, unsigned long len) {
+    dprintf(2, "list index %lu out of range (length %lu)\n", i, len);
+    abort();
+}
+
+/* The address of element `i`; out of range is an error. (The compiler inlines
+   this; the Rust bindings and the runtime call it.) */
+__attribute__((weak)) void *__sic_vec_at(__sic_list *l, unsigned long i) {
+    unsigned long len = l ? l->len : 0;
+    if (i >= len) __sic_vec_out_of_range(i, len);
+    return l->data + i * l->esize;
+}
+
+/* A range-`for` over a list that changed length inside the loop. */
+__attribute__((weak)) void __sic_vec_changed(void) {
+    dprintf(2, "list changed during iteration\n");
+    abort();
+}
+
+__attribute__((weak)) unsigned long __sic_vec_len(__sic_list *l) { return l ? l->len : 0; }
+
 /* Share the handle: another owner (a binding, a return, a closure capture). */
-__attribute__((weak)) void __sic_list_retain(__sic_list *l) {
+__attribute__((weak)) void __sic_vec_retain(__sic_list *l) {
     if (l) __atomic_fetch_add(&l->rc, 1, __ATOMIC_SEQ_CST);
 }
 
@@ -186,13 +229,13 @@ __attribute__((weak)) void __sic_list_retain(__sic_list *l) {
    `weak_retain`/`weak_release` count weak owners; `upgrade` returns the handle
    with a fresh STRONG reference if it is still live, else NULL — so a weak ref
    detects a freed container and breaks reference cycles. */
-__attribute__((weak)) void __sic_list_weak_retain(__sic_list *l) {
+__attribute__((weak)) void __sic_vec_weak_retain(__sic_list *l) {
     if (l) __atomic_fetch_add(&l->wrc, 1, __ATOMIC_SEQ_CST);
 }
-__attribute__((weak)) void __sic_list_weak_release(__sic_list *l) {
+__attribute__((weak)) void __sic_vec_weak_release(__sic_list *l) {
     if (l && __atomic_sub_fetch(&l->wrc, 1, __ATOMIC_SEQ_CST) == 0) free(l);   /* contents already freed at rc==0 */
 }
-__attribute__((weak)) __sic_list *__sic_list_upgrade(__sic_list *l) {
+__attribute__((weak)) __sic_list *__sic_vec_upgrade(__sic_list *l) {
     if (!l) return 0;
     unsigned long n = __atomic_load_n(&l->rc, __ATOMIC_SEQ_CST);
     while (n > 0)   /* only while some strong owner keeps it */
@@ -200,78 +243,59 @@ __attribute__((weak)) __sic_list *__sic_list_upgrade(__sic_list *l) {
     return 0;
 }
 
-__attribute__((weak)) void __sic_list_push(__sic_list *l, unsigned long vty, unsigned long vslot, int vowned) {
-    if (l->len >= l->cap) {
-        l->cap = l->cap * 2;
-        l->vty = (unsigned long *)realloc(l->vty, sizeof(unsigned long) * l->cap);
-        l->vslot = (unsigned long *)realloc(l->vslot, sizeof(unsigned long) * l->cap);
-        l->vowned = (int *)realloc(l->vowned, sizeof(int) * l->cap);
-    }
-    l->vty[l->len] = vty;
-    l->vslot[l->len] = vslot;
-    l->vowned[l->len] = vowned;
-    l->len = l->len + 1;
+/* A `list<weak<…>>`'s element type info: an element is a weak handle, its
+   copies weak references (a list's or a dict's). */
+extern __attribute__((weak)) void __sic_dict_weak_retain(void *);
+/* (A pointer made from an integer is raw: no bounds check on a block that is
+   not `new`'s.) */
+static void *__sic_word_at(void *p) { return *(void **)(unsigned long)p; }
+static void __sic_weak_vec_retain(void *p) { __sic_vec_weak_retain((__sic_list *)__sic_word_at(p)); }
+static void __sic_weak_vec_release(void *p) { __sic_vec_weak_release((__sic_list *)__sic_word_at(p)); }
+static void __sic_weak_dict_retain(void *p) { if (__sic_dict_weak_retain) __sic_dict_weak_retain(__sic_word_at(p)); }
+static void __sic_weak_dict_release(void *p) { if (__sic_dict_weak_release) __sic_dict_weak_release(__sic_word_at(p)); }
+static const __sic_elem_tinfo __sic_weak_vec_info = { "weak", 0, sizeof(void *), 0, 0, 0, __sic_weak_vec_retain, __sic_weak_vec_release };
+static const __sic_elem_tinfo __sic_weak_dict_info = { "weak", 0, sizeof(void *), 0, 0, 0, __sic_weak_dict_retain, __sic_weak_dict_release };
+__attribute__((weak)) const __sic_elem_tinfo *__sic_vec_weak_info(int is_dict) {
+    return is_dict ? &__sic_weak_dict_info : &__sic_weak_vec_info;
 }
 
-/* Read element i into *oty/*oslot; out-of-range reads back as 0 (returns found). */
-__attribute__((weak)) int __sic_list_get(__sic_list *l, unsigned long i, unsigned long *oty, unsigned long *oslot) {
-    if (!l || i >= l->len) { *oty = 0; *oslot = 0; return 0; }
-    *oty = l->vty[i];
-    *oslot = l->vslot[i];
-    return 1;
+/* Release the element at `e`, by the element type. */
+static void __sic_vec_release_at(__sic_list *l, unsigned char *e) {
+    if (l->ti && l->ti->release && !(l->flags & __SIC_VEC_BORROWED)) l->ti->release(e);
 }
-
-__attribute__((weak)) void __sic_list_set(__sic_list *l, unsigned long i, unsigned long vty, unsigned long vslot, int vowned) {
-    if (!l || i >= l->len) return;
-    __sic_box_free(l->vslot[i], l->vowned[i], l->vty[i]);    /* reclaim the replaced element */
-    l->vty[i] = vty;
-    l->vslot[i] = vslot;
-    l->vowned[i] = vowned;
-}
-
-__attribute__((weak)) unsigned long __sic_list_len(__sic_list *l) { return l ? l->len : 0; }
 
 /* Drop the last element, if any (the second half of `l.pop()`). */
-__attribute__((weak)) void __sic_list_drop_last(__sic_list *l) {
+__attribute__((weak)) void __sic_vec_drop_last(__sic_list *l) {
     if (!l || l->len == 0) return;
     l->len--;
-    __sic_box_free(l->vslot[l->len], l->vowned[l->len], l->vty[l->len]);
+    __sic_vec_release_at(l, l->data + l->len * l->esize);
 }
 
-/* `.values` (sic.md §"Iterators"): a fresh list with each element BORROWED
-   (vowned=0 — the source list keeps ownership). */
-__attribute__((weak)) __sic_list *__sic_list_values(__sic_list *l) {
-    __sic_list *r = __sic_list_new();
-    if (l) for (unsigned long i = 0; i < l->len; i++)
-        __sic_list_push(r, l->vty[i], l->vslot[i], 0);
-    return r;
+/* Remove the last element, moved out: its bytes have a new owner. */
+__attribute__((weak)) void __sic_vec_take_last(__sic_list *l) {
+    if (l && l->len > 0) l->len--;
 }
 
 /* `.keys` (sic.md §"Iterators"): a fresh list of the indices 0..len-1. */
-__attribute__((weak)) __sic_list *__sic_list_keys(__sic_list *l) {
-    __sic_list *r = __sic_list_new();
-    if (l) for (unsigned long i = 0; i < l->len; i++)
-        __sic_list_push(r, 0, i, 0);
+__attribute__((weak)) __sic_list *__sic_vec_keys(__sic_list *l) {
+    __sic_list *r = __sic_vec_new(sizeof(unsigned long), 0);
+    unsigned long n = l ? l->len : 0;
+    __sic_vec_reserve(r, n);
+    unsigned long *k = (unsigned long *)(unsigned long)r->data;
+    for (unsigned long i = 0; i < n; i++) k[i] = i;
+    r->len = n;
     return r;
 }
 
-/* Release one strong reference; at zero free the owned elements and the arrays.
+/* Release one strong reference; at zero release the elements and free them.
    The handle struct itself is kept while weak references remain (so they can see
    it is dead), and freed by the last weak release. */
-__attribute__((weak)) void __sic_list_free(__sic_list *l) {
+__attribute__((weak)) void __sic_vec_free(__sic_list *l) {
     if (!l || __atomic_load_n(&l->rc, __ATOMIC_SEQ_CST) == 0 || __atomic_sub_fetch(&l->rc, 1, __ATOMIC_SEQ_CST) != 0) return;
     for (unsigned long i = 0; i < l->len; i++)
-        __sic_box_free(l->vslot[i], l->vowned[i], l->vty[i]);
-    for (unsigned long i = 0; i < l->nretired; i++)
-        __sic_box_free(l->retired[i], l->retired_owned[i], l->retired_ty[i]);
-    free(l->retired);
-    free(l->retired_owned);
-    free(l->retired_ty);
-    l->retired = 0; l->retired_owned = 0; l->retired_ty = 0; l->nretired = 0;
-    free(l->vty);
-    free(l->vslot);
-    free(l->vowned);
-    l->vty = 0; l->vslot = 0; l->vowned = 0; l->len = 0; l->cap = 0;
+        __sic_vec_release_at(l, l->data + i * l->esize);
+    free(l->data);
+    l->data = 0; l->len = 0; l->cap = 0;
     if (__atomic_sub_fetch(&l->wrc, 1, __ATOMIC_SEQ_CST) == 0) free(l);
 }
 
@@ -282,8 +306,8 @@ __attribute__((weak)) void __sic_list_free(__sic_list *l) {
    `ti`, which the compiler passes (`__sic_elem_tinfo`, at the top). */
 struct __sic_dict;
 extern __attribute__((weak)) struct __sic_dict *__sic_dict_clone(struct __sic_dict *, const __sic_elem_tinfo *);
-extern __attribute__((weak)) void __sic_dict_weak_retain(struct __sic_dict *);
-__sic_list *__sic_list_clone(__sic_list *l, const __sic_elem_tinfo *ti);
+struct __sic_list *__sic_vec_clone(struct __sic_list *l, const __sic_elem_tinfo *ti);
+extern __attribute__((weak)) void __sic_vec_weak_retain(struct __sic_list *);
 extern int dprintf(int fd, const char *fmt, ...);
 extern void abort(void);
 
@@ -312,11 +336,11 @@ __attribute__((weak)) unsigned long __sic_str_box_clone(unsigned long vslot) {
 /* A copy of one element box, by its `vowned` kind and its type `ti`. */
 __attribute__((weak)) unsigned long __sic_box_clone(unsigned long vslot, int vowned, const __sic_elem_tinfo *ti) {
     if (vowned == 2) return __sic_str_box_clone(vslot);
-    if (vowned == 5) { __sic_list_weak_retain((__sic_list *)vslot); return vslot; }
+    if (vowned == 5) { __sic_vec_weak_retain((struct __sic_list *)vslot); return vslot; }
     if (vowned == 12) { if (ti && ti->retain) ti->retain(&vslot); return vslot; }
     if (vowned == 9 && __sic_bi_clone) return (unsigned long)__sic_bi_clone((const struct __sic_bi *)vslot);
     if (vowned == 10 && __sic_rat_clone) return (unsigned long)__sic_rat_clone((const struct __sic_rat *)vslot);
-    if (vowned == 6) { __sic_dict_weak_retain((struct __sic_dict *)vslot); return vslot; }
+    if (vowned == 6) { __sic_dict_weak_retain((void *)vslot); return vslot; }
     if (vowned == 1 || vowned == 8) {
         /* a struct in its own block (8: after a `[dtor | pad]` header) */
         if (!ti) __sic_cannot_clone("a container element of unknown type");
@@ -329,55 +353,61 @@ __attribute__((weak)) unsigned long __sic_box_clone(unsigned long vslot, int vow
     if (vowned == 3 || vowned == 4 || vowned == 7) {
         /* a nested container or a tuple: its handle, copied by its type */
         if (ti && ti->clone) { ti->clone(&vslot); return vslot; }
-        if (vowned == 3) return (unsigned long)__sic_list_clone((__sic_list *)vslot, 0);
+        if (vowned == 3) return (unsigned long)__sic_vec_clone((struct __sic_list *)vslot, 0);
         if (vowned == 4) return (unsigned long)__sic_dict_clone((struct __sic_dict *)vslot, 0);
         __sic_cannot_clone("a tuple of unknown type");
     }
     return vslot;   /* 0: a scalar or a borrowed value */
 }
 
-__attribute__((weak)) __sic_list *__sic_list_clone(__sic_list *l, const __sic_elem_tinfo *ti) {
-    __sic_list *r = __sic_list_new();
-    if (l) for (unsigned long i = 0; i < l->len; i++) {
-        const __sic_elem_tinfo *t = l->vty[i] ? (const __sic_elem_tinfo *)l->vty[i] : ti;
-        __sic_list_push(r, l->vty[i], __sic_box_clone(l->vslot[i], l->vowned[i], t), l->vowned[i]);
-    }
+/* An independent copy: the elements' bytes, each then copied by the element
+   type (its `clone`, else a shared copy through `retain`). `ti` is the
+   compiler's element type info, for a list made without one. */
+__attribute__((weak)) __sic_list *__sic_vec_clone(__sic_list *l, const __sic_elem_tinfo *ti) {
+    if (!l) return __sic_vec_new(ti ? ti->size : 8, ti);
+    const __sic_elem_tinfo *t = l->ti ? l->ti : ti;
+    __sic_list *r = __sic_vec_new(l->esize, t);
+    __sic_vec_reserve(r, l->len);
+    if (l->len) memcpy(r->data, l->data, l->len * l->esize);
+    r->len = l->len;
+    if (t)   /* the copy owns its elements, a borrowed list's too */
+        for (unsigned long i = 0; i < r->len; i++) {
+            unsigned char *e = r->data + i * r->esize;
+            if (t->clone) t->clone(e);
+            else if (t->retain) t->retain(e);
+        }
     return r;
 }
 
-/* Remove the last element of a `list<any>`, keeping its box (see `retired`). */
-__attribute__((weak)) void __sic_list_retire_last(__sic_list *l) {
-    if (!l || l->len == 0) return;
-    l->len--;
-    l->retired = (unsigned long *)realloc(l->retired, (l->nretired + 1) * sizeof(unsigned long));
-    l->retired_owned = (int *)realloc(l->retired_owned, (l->nretired + 1) * sizeof(int));
-    l->retired_ty = (unsigned long *)realloc(l->retired_ty, (l->nretired + 1) * sizeof(unsigned long));
-    l->retired[l->nretired] = l->vslot[l->len];
-    l->retired_owned[l->nretired] = l->vowned[l->len];
-    l->retired_ty[l->nretired] = l->vty[l->len];
-    l->nretired++;
-}
-
-/* Remove the last element, moved out: its bytes have a new owner, so only the box
-   goes, with no destructor. */
-__attribute__((weak)) void __sic_list_take_last(__sic_list *l) {
-    if (!l || l->len == 0) return;
-    l->len--;
-    if (l->vowned[l->len] == 8) free((void **)l->vslot[l->len] - 2);
-    else if (l->vowned[l->len] == 1) free((void *)l->vslot[l->len]);
-}
-
 /* `l.pop()`, instantiated with the list's element type: an ordinary copy of the last
-   element and an ordinary return, so every element type owns what it should. On an
-   empty list the read gives a zero value, as any read past the end does. */
-T __sic_list_pop<T>(list<T> *l) {
+   element and an ordinary return, so every element type owns what it should. An
+   empty list's last element is out of range. */
+T __sic_vec_pop<T>(list<T> *l) {
     T v = (*l)[l.length - 1];
-    __sic_list_drop_last((__sic_list *)*l);
+    __sic_vec_drop_last((__sic_list *)*l);
     return v;
 }
 
-static any __sic_list_pop_any(list<any> *l) {
-    any v = (*l)[l.length - 1];
-    __sic_list_retire_last((__sic_list *)*l);
-    return v;
+/* A `string` element's type info, for lists made outside the compiler (the Rust
+   bindings' `SicList<SicString>`): the element is the 24-byte descriptor
+   `{data, size, rc}`, `rc` its block's count (a view's is 0 or 1). */
+/* (The runtime is SIC: a pointer made from an integer is raw, read without a
+   bounds check, as these are not `new` blocks.) */
+static void __sic_vec_str_release(void *p) {
+    const unsigned long *d = (const unsigned long *)(unsigned long)p;
+    __sic_str_rc_release((unsigned long *)d[2]);
 }
+static void __sic_vec_str_retain(void *p) {
+    const unsigned long *d = (const unsigned long *)(unsigned long)p;
+    unsigned long *rc = (unsigned long *)d[2];
+    if ((unsigned long)rc > 1) __atomic_fetch_add(rc, 1, __ATOMIC_SEQ_CST);
+}
+static void __sic_vec_str_clone(void *p) {
+    unsigned long desc = __sic_str_box_clone((unsigned long)p);
+    memcpy(p, (const void *)desc, 3 * sizeof(unsigned long));
+}
+static const __sic_elem_tinfo __sic_vec_string_tinfo = {
+    "string", 0, 3 * sizeof(unsigned long), 0,
+    __sic_vec_str_clone, 0, __sic_vec_str_retain, __sic_vec_str_release
+};
+__attribute__((weak)) const __sic_elem_tinfo *__sic_vec_string_info(void) { return &__sic_vec_string_tinfo; }

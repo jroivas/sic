@@ -202,14 +202,16 @@ __attribute__((weak)) void __sic_dict_free(__sic_dict *d) {
 
 /* ── Enumeration → `list` (sic.md §"Iterators", `.keys`/`.values`) ────────────
    These build a `list` handle from a dict's live entries in insertion order,
-   reusing the list runtime (prepended alongside dict). The list value-box is the
-   same (vty, vslot, vowned) triple as a dict value, so `values` copies it
-   directly (BORROWED, vowned=0 — the dict keeps ownership). Scalar keys box as
-   (0, key, 0); string keys are rebuilt as OWNED sic strings so the list can
-   outlive the dict's own key bytes. */
+   reusing the list runtime (prepended alongside dict). A list holds its
+   elements themselves (`esize` bytes each), so a value is taken out of its box:
+   `values` borrows them (the dict keeps ownership); scalar keys are copied;
+   string keys are rebuilt as OWNED sic strings so the list can outlive the
+   dict's own key bytes. */
 struct __sic_list;
-extern struct __sic_list *__sic_list_new(void);
-extern void __sic_list_push(struct __sic_list *, unsigned long, unsigned long, int);
+struct __sic_elem_tinfo;
+extern struct __sic_list *__sic_vec_new(unsigned long, const struct __sic_elem_tinfo *);
+extern void *__sic_vec_append(struct __sic_list *);
+extern void __sic_vec_borrow(struct __sic_list *);
 
 /* Build a refcounted OWNED sic `string` block from raw bytes, matching the
    frontend's `emit_dict_owned_string` layout: [ rc cell (1 word) | {data,size,rc}
@@ -231,28 +233,57 @@ __attribute__((weak)) void *__sic_str_owned(const char *src, unsigned long n) {
     return desc;
 }
 
-__attribute__((weak)) void *__sic_dict_values(__sic_dict *d) {
-    struct __sic_list *l = __sic_list_new();
-    if (d) for (unsigned long e = 0; e < d->nents; e++)
-        if (d->ents[e].live)
-            __sic_list_push(l, d->ents[e].vty, d->ents[e].vslot, 0);
+/* The values, borrowed, as a list of `esize`-byte elements: `how` says where a
+   value is in its box — 0 the slot word itself, 1 at the address in the slot (a
+   string, a struct), 2 an `any` (its type and value word, an aggregate of up to
+   24 bytes copied into the words as an `any` holds it). */
+__attribute__((weak)) void *__sic_dict_values(__sic_dict *d, unsigned long esize, int how, const struct __sic_elem_tinfo *ti) {
+    struct __sic_list *l = __sic_vec_new(esize, ti);
+    __sic_vec_borrow(l);
+    if (d) for (unsigned long e = 0; e < d->nents; e++) {
+        if (!d->ents[e].live) continue;
+        unsigned long slot = d->ents[e].vslot;
+        unsigned char *p = (unsigned char *)__sic_vec_append(l);
+        if (how == 1) {
+            if (slot) memcpy(p, (const void *)slot, esize);
+        } else if (how == 2) {
+            /* The type info's `size` and `kind` (u32s at 16 and 20: the list
+               runtime, which defines it, comes later in the unit). */
+            const unsigned char *vt = (const unsigned char *)d->ents[e].vty;
+            ((unsigned long *)p)[0] = (unsigned long)vt;
+            ((unsigned long *)p)[1] = slot;
+            if (vt && slot) {
+                unsigned int size = *(const unsigned int *)(vt + 16), kind = *(const unsigned int *)(vt + 20);
+                if ((kind == 9 || kind == 11 || kind == 12 || kind == 13) && size <= 24)
+                    memcpy(p + 8, (const void *)slot, size);
+            }
+        } else {
+            memcpy(p, &slot, esize < sizeof slot ? esize : sizeof slot);
+        }
+    }
     return l;
 }
 
-__attribute__((weak)) void *__sic_dict_keys_scalar(__sic_dict *d) {
-    struct __sic_list *l = __sic_list_new();
+/* The keys of a scalar-keyed dict, copied (`esize` bytes each). */
+__attribute__((weak)) void *__sic_dict_keys_scalar(__sic_dict *d, unsigned long esize) {
+    struct __sic_list *l = __sic_vec_new(esize, 0);
     if (d) for (unsigned long e = 0; e < d->nents; e++)
-        if (d->ents[e].live)
-            __sic_list_push(l, 0, d->ents[e].a, 0);
+        if (d->ents[e].live) {
+            unsigned long k = d->ents[e].a;
+            memcpy(__sic_vec_append(l), &k, esize < sizeof k ? esize : sizeof k);
+        }
     return l;
 }
 
-__attribute__((weak)) void *__sic_dict_keys_string(__sic_dict *d) {
-    struct __sic_list *l = __sic_list_new();
+/* The keys of a string-keyed dict, as owned strings; `ti` releases a string. */
+__attribute__((weak)) void *__sic_dict_keys_string(__sic_dict *d, const struct __sic_elem_tinfo *ti) {
+    struct __sic_list *l = __sic_vec_new(24, ti);
     if (d) for (unsigned long e = 0; e < d->nents; e++)
-        if (d->ents[e].live)
-            __sic_list_push(l, 0, (unsigned long)__sic_str_owned(
-                (const char *)d->ents[e].a, d->ents[e].b), 2);
+        if (d->ents[e].live) {
+            const unsigned long *desc = (const unsigned long *)__sic_str_owned(
+                (const char *)d->ents[e].a, d->ents[e].b);
+            memcpy(__sic_vec_append(l), desc, 24);
+        }
     return l;
 }
 

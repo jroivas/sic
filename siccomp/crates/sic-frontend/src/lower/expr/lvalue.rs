@@ -426,16 +426,13 @@ impl<'m> FuncCtx<'m> {
                     return Ok(LValue::plain(ptr, v));
                 }
             }
-            // sic `list[i]` whose element is an aggregate — a read-lvalue for
-            // `l[i].field` (sic.md §"List").
+            // sic `list[i]` (sic.md §"List"): the element, in place — read,
+            // written, `l[i].field`, `l[i] += 1` (after the bounds check).
             if matches!(self.infer_expr_type(base), Ok(t) if super::super::types::is_list(&t)
                 || matches!(&t, Type::Pointer(i) if super::super::types::is_list(i)))
             {
-                let v = self.list_elem_of(base);
-                if matches!(v, Type::Struct(_) | Type::Union(_)) {
-                    let ptr = self.lower_list_get(base, index, &base.span)?;
-                    return Ok(LValue::plain(ptr, v));
-                }
+                let (ptr, v) = self.list_elem_addr(base, index)?;
+                return Ok(LValue::plain(ptr, v));
             }
         }
         let base_val = self.lower_expr(base)?;

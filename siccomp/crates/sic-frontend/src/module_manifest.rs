@@ -10,7 +10,7 @@
 //!
 //! Format (v3):
 //! ```text
-//! sicmod 3
+//! sicmod 4
 //! module std
 //! triple x86_64-linux-gnu
 //! link -L/opt/sic/lib -lstd
@@ -46,8 +46,10 @@ use crate::lower::types as ltypes;
 /// consumer hard-errors on a version it does not understand. v2 adds `struct`/
 /// `union` records and `@name` aggregate tokens (v1 was scalars + pointers only);
 /// v3 a function's calling convention (`@cc:win64`), which a v2 reader would
-/// ignore and call as System V.
-pub const MANIFEST_VERSION: u32 = 3;
+/// ignore and call as System V. v4: a `list` holds its elements unboxed (the
+/// format is v3's; a module built with lists boxed can't be linked with one
+/// built since).
+pub const MANIFEST_VERSION: u32 = 4;
 
 /// One exported symbol in a manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
