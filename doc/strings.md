@@ -218,8 +218,8 @@ string owned = s.dup;        // independent heap copy
 `char*` or `char[]`.
 
 You rarely need `.dup` explicitly: returning a `string` that views a *local*
-buffer copies it automatically (see
-[copy-on-escape](memory-and-ownership.md#copy-on-escape)). Reach for `.dup` when
+buffer, or storing it into a field, a global or a container, copies it
+automatically (see [copy-on-escape](memory-and-ownership.md#copy-on-escape)). Reach for `.dup` when
 you want to keep a copy past the source's lifetime in some other situation.
 
 ## Ownership in one line

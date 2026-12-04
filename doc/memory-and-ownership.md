@@ -74,15 +74,22 @@ string label(int n) {
 This is the default; you don't write `.dup`. The rules follow the buffer's
 lifetime:
 
-- View of a **local** stack buffer (or a `bigint`/`fixed` `.str`, which is freed
-  at scope exit) → **copied on return**.
-- Once the value becomes owned (e.g. after `s = s + "!"`), returning it just
-  **moves** it — no second copy.
+- A view of a buffer that may not outlive the frame is **copied when it
+  escapes**: a **local** stack buffer, a `bigint`/`fixed` `.str` (freed at scope
+  exit), and any other `char*` but a literal or a parameter (a local `char *p`,
+  `de->d_name`, a call's result).
+- It escapes when it is **returned**, or **stored anywhere but a local
+  variable**: a struct field (`h.s = b`, `p->s = b`, `holder h = { b }`), a
+  global, a list or dict element, or an `any` that is kept.
+- Once the value becomes owned (e.g. after `s = s + "!"`), returning or storing
+  it just **shares** it — no second copy. A literal stays a view everywhere.
 - A borrowed `string`/`char*` argument returned as-is is **not copied** (the
   caller's data outlives the call).
 
-So `char b[10]; …; string s = b; return s;` returns a correct owned copy, while
-`string fun(string p) { return p; }` copies nothing.
+So `char b[10]; …; string s = b; return s;` returns a correct owned copy, and so
+does `holder h; h.s = b; return h;`, while `string fun(string p) { return p; }`
+copies nothing. A local `string s = b` stays a view while it is used in the
+frame: it sees later changes to `b`.
 
 ## `defer`
 
