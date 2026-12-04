@@ -1,0 +1,52 @@
+// A string stored anywhere but a local variable owns its bytes: a view of a
+// local buffer, or of a pointer whose buffer may not outlive the frame, is
+// copied when it is stored into a field (also through a pointer and in a brace
+// initializer), a global or a kept `any`, as a returned one is. They were views
+// and dangled once the function returned. A parameter's pointer stays a view.
+// Returns 42.
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+struct holder { string s; }
+holder g;
+// Overwrite the stack a returned function used: a view of its buffer would
+// read 'Z's.
+static void clobber() { char junk[256]; memset(junk, 'Z', 255); junk[255] = 0; printf("%s", junk + 255); }
+holder ret_struct() { char b[8]; strcpy(b, "ab"); holder h; h.s = b; return h; }
+holder *heap_struct() { char b[8]; strcpy(b, "cd"); holder *h = new holder(); h->s = b; return h; }
+void set_global() { char b[8]; strcpy(b, "ef"); g.s = b; }
+string ret_local() { char b[8]; strcpy(b, "gh"); string s = b; return s; }
+holder init_struct() { char b[8]; strcpy(b, "ij"); holder h = { b }; return h; }
+holder via_string() { char b[8]; strcpy(b, "kl"); string s = b; holder h; h.s = s; return h; }
+holder via_ptr() { char *p = (char *)malloc(8); strcpy(p, "mn"); string s = p; holder h; h.s = s; memset(p, 0, 8); free(p); return h; }
+string reassign() { char b[8]; strcpy(b, "op"); string s = "x"; s = b; return s; }
+any to_any() { char b[8]; strcpy(b, "qr"); string s = b; any a = s; return a; }
+string param_view(char *p) { string s = p; return s; }
+int main()
+{
+    int r = 0;
+    holder a = ret_struct(); clobber();
+    if (a.s != "ab") r |= 1;
+    holder *p = heap_struct(); clobber();
+    if (p->s != "cd") r |= 2;
+    set_global(); clobber();
+    if (g.s != "ef") r |= 4;
+    string l = ret_local(); clobber();
+    if (l != "gh") r |= 8;
+    holder i = init_struct(); clobber();
+    if (i.s != "ij") r |= 16;
+    holder v = via_string(); clobber();
+    if (v.s != "kl") r |= 32;
+    holder w = via_ptr(); clobber();
+    if (w.s != "mn") r |= 64;
+    string ra = reassign(); clobber();
+    if (ra != "op") r |= 128;
+    any an = to_any(); clobber();
+    string as = an;
+    if (as != "qr") r |= 256;
+    char keep[4]; strcpy(keep, "st");
+    string pv = param_view(keep);
+    if (pv.ptr != keep) r |= 512;   // a parameter's pointer stays a view
+    del p;
+    return r == 0 ? 42 : r;
+}

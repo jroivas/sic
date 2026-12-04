@@ -442,6 +442,12 @@ pub struct FuncCtx<'m> {
     pub unpack_counter: u32,
     /// The function being lowered (for per-function tuple decisions).
     pub cur_fn: String,
+    /// Its parameters' names: a `char*` parameter points at the caller's
+    /// memory, so a `string` view of it needs no copy-on-escape marker.
+    pub param_names: sic_ir::fast_hash::HashSet<String>,
+    /// The variable `lower_initializer` is initializing: a `string` member
+    /// below it (`holder h = {buf}`) is stored as a field is, owning its bytes.
+    pub init_top: Option<Val>,
     /// Locals declared as a plain `tuple` (their shape comes from assignments).
     pub plain_tuple_locals: sic_ir::fast_hash::HashSet<ValId>,
     /// Nesting of conditionally/repeatedly executed code (if/switch/match/loop
@@ -586,6 +592,8 @@ impl<'m> FuncCtx<'m> {
             fat_locals: sic_ir::fast_hash::HashSet::default(),
             ptr_bounds: HashMap::default(),
             escaped_names: sic_ir::fast_hash::HashSet::default(),
+            param_names: sic_ir::fast_hash::HashSet::default(),
+            init_top: None,
             base_names: sic_ir::fast_hash::HashSet::default(),
             addr_only: false,
             vla_sizes: HashMap::default(),
@@ -2772,6 +2780,16 @@ impl<'m> Lowerer {
             fc.val_types.insert(p.0, pty);
             match op {
                 ValueOp::Share => fc.share_counted_at(&Val::Local(p), elem)?,
+                // A string kept (by an `any`) owns its bytes: a copy-on-escape
+                // view becomes an owned copy in place.
+                ValueOp::Retain if super::types::is_sic_string(elem) => {
+                    let tmp = fc.alloc_val();
+                    fc.push_instr(Instr::Alloca { dest: tmp, ty: elem.clone(), align: None });
+                    fc.emit_string_return_into(&Val::Local(tmp), &Val::Local(p))?;
+                    let size = elem.size_of(fc.ptr_size());
+                    let align = elem.align_of(fc.ptr_size()) as u64;
+                    fc.push_instr(Instr::MemCopy { dst: Val::Local(p), src: Val::Local(tmp), size, align });
+                }
                 ValueOp::Retain => fc.retain_managed_at(Val::Local(p), elem)?,
                 ValueOp::Release => fc.release_managed_at(Val::Local(p), elem)?,
             }
@@ -2949,7 +2967,7 @@ impl<'m> Lowerer {
         // never-moved `new`/`@` pointers are treated as checkable fat pointers.
         if fc.is_sic() {
             let mut scan = WriteScan::default();
-            for p in params.iter() { if let Some(n) = &p.name { scan.param(n); } }
+            for p in params.iter() { if let Some(n) = &p.name { scan.param(n); fc.param_names.insert(n.clone()); } }
             for s in body { scan.stmt(s); }
             fc.base_names = scan.bases();
             fc.moved_names = scan.moved;
@@ -4140,7 +4158,11 @@ impl<'m> FuncCtx<'m> {
         // (`Option<int> x = Option::Some(5)`) resolves to its monomorph.
         let prev = self.expected_ty.replace(ty.clone());
         let outer_temp = self.last_struct_temp.take();
+        // The outermost variable: a struct's members are initialized through here too.
+        let prev_top = self.init_top.clone();
+        if prev_top.is_none() { self.init_top = Some(ptr.clone()); }
         let r = self.lower_initializer_inner(init, ptr.clone(), ty);
+        self.init_top = prev_top;
         self.expected_ty = prev;
         r?;
         // A managed struct initialized from an existing object (`S b = a;`, a
@@ -4248,20 +4270,31 @@ impl<'m> FuncCtx<'m> {
                     self.retain_string_at(&ptr)?;
                     return Ok(());
                 }
+                // A member (`holder h = {buf}`) owns its bytes, as `h.s = buf` does.
+                let member = self.init_top.as_ref().is_some_and(|t| *t != ptr);
                 if is_str {
                     let src = self.lower_aggregate_ptr(e)?;
-                    self.push_instr(Instr::MemCopy { dst: ptr.clone(), src, size, align });
-                    self.retain_string_at(&ptr)?;
+                    if member {
+                        self.emit_string_return_into(&ptr, &src)?;
+                    } else {
+                        self.push_instr(Instr::MemCopy { dst: ptr.clone(), src, size, align });
+                        self.retain_string_at(&ptr)?;
+                    }
                 } else {
-                    // `string s = <char*/char[]>` wraps a view. A local stack array
-                    // (`char b[10]`) gets the copy-on-escape sentinel so `return s`
-                    // materializes an owned copy instead of dangling; a static/caller
-                    // pointer stays a plain (rc=NULL) view.
-                    let rc = if self.needs_copy_on_escape(e) { Self::RC_LOCAL_SENTINEL } else { 0 };
+                    // `string s = <char*/char[]>` wraps a view. One of a buffer that
+                    // may not outlive the frame (a local array, a pointer of unknown
+                    // origin) gets the copy-on-escape marker, so `return s` or
+                    // `h.s = s` makes an owned copy instead of dangling; a literal or
+                    // a parameter's pointer stays a plain (rc=NULL) view.
+                    let rc = if member || self.needs_copy_on_escape(e) { Self::RC_LOCAL_SENTINEL } else { 0 };
                     let v = self.lower_expr(e)?;
                     let cp = self.coerce(v, &Type::char_ptr())?;
                     let src = self.cstr_to_string_rc(cp, rc)?;
-                    self.push_instr(Instr::MemCopy { dst: ptr.clone(), src, size, align });
+                    if member {
+                        self.emit_string_return_into(&ptr, &src)?;
+                    } else {
+                        self.push_instr(Instr::MemCopy { dst: ptr.clone(), src, size, align });
+                    }
                 }
                 return Ok(());
             }

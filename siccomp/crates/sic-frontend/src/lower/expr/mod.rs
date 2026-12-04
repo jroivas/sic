@@ -4133,6 +4133,27 @@ impl<'m> FuncCtx<'m> {
         Ok(())
     }
 
+    /// Store string `src` into `dst`, a place that may outlive this frame (a
+    /// field, a global): an owned copy of a copy-on-escape view, else `src`
+    /// shared. The previous value is released after the new one is taken.
+    pub(crate) fn store_string_owning(&mut self, dst: &Val, src: &Val) -> Result<()> {
+        let sty = super::types::sic_string_type(self.ptr_size());
+        let tmp = self.alloc_val();
+        self.push_instr(Instr::Alloca { dest: tmp, ty: sty.clone(), align: None });
+        self.emit_string_return_into(&Val::Local(tmp), src)?;
+        self.release_string_at(dst)?;
+        let size = sty.size_of(self.ptr_size());
+        let align = sty.align_of(self.ptr_size()) as u64;
+        self.push_instr(Instr::MemCopy { dst: dst.clone(), src: Val::Local(tmp), size, align });
+        Ok(())
+    }
+
+    /// Whether `e` names a local variable (a parameter too): not a field, an
+    /// element, a dereference or a global.
+    pub(crate) fn is_local_var_expr(&self, e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Ident(n) if matches!(self.lookup(n), Some(super::func::LookupResult::Local(..))))
+    }
+
     fn lower_string_concat(&mut self, lhs: &Expr, rhs: &Expr) -> Result<Val> {
         let (d1, s1) = self.string_operand_parts(lhs)?;
         let (d2, s2) = self.string_operand_parts(rhs)?;
@@ -4612,6 +4633,26 @@ impl<'m> FuncCtx<'m> {
     /// it stays a zero-copy view.
     pub(crate) fn needs_copy_on_escape(&self, e: &Expr) -> bool {
         if self.is_local_stack_buffer(e) { return true; }
+        // Any other `char*` but a literal, a parameter or a global: its buffer's
+        // lifetime is unknown (`de->d_name`, a local `char *p`, a call's result).
+        if self.is_sic() {
+            let mut b = e;
+            while let ExprKind::Cast { expr, .. } = &b.kind { b = expr.as_ref(); }
+            match &b.kind {
+                ExprKind::StringLit(_) => return false,
+                ExprKind::Ident(n) => {
+                    // The parameters' scope is the function's first (`locals[1]`).
+                    let scope = self.locals.iter().rposition(|s| s.contains_key(n));
+                    if self.param_names.contains(n) && scope == Some(1) { return false; }
+                    if !matches!(self.lookup(n), Some(super::func::LookupResult::Local(..))) { return false; }
+                    return true;
+                }
+                _ => {}
+            }
+            if !matches!(&b.kind, ExprKind::Field { name, .. } if name == "str") {
+                return true;
+            }
+        }
         // `((bigint)x).str` / `f.str` — a fresh heap string auto-freed at scope exit.
         if let ExprKind::Field { base, name } = &e.kind {
             if name == "str" {
@@ -7350,9 +7391,17 @@ impl<'m> FuncCtx<'m> {
                 return Ok(lv.ptr);
             }
             if !is_str {
+                // A view (rc NULL), marked when its buffer may not outlive the
+                // frame; stored anywhere but a local variable, an owned copy.
+                let escaping = !self.is_local_var_expr(lhs);
+                let rc = if escaping || self.needs_copy_on_escape(rhs) { Self::RC_LOCAL_SENTINEL } else { 0 };
                 let v = self.lower_expr(rhs)?;
                 let cp = self.coerce(v, &Type::char_ptr())?;
-                let src = self.cstr_to_string(cp)?; // non-owning {data,size,rc=NULL}
+                let src = self.cstr_to_string_rc(cp, rc)?;
+                if escaping {
+                    self.store_string_owning(&lv.ptr, &src)?;
+                    return Ok(lv.ptr);
+                }
                 let size = lv.ty.size_of(self.ptr_size());
                 let align = lv.ty.align_of(self.ptr_size());
                 self.retain_string_at(&src)?;       // rc=NULL → no-op
@@ -7461,6 +7510,12 @@ impl<'m> FuncCtx<'m> {
             // one, then overwrite. Retain-before-release keeps a self-assign /
             // alias balanced.
             if self.is_sic() && super::types::is_sic_string(&lv.ty) {
+                // A field, a global, an element: a view of a buffer that may not
+                // outlive the frame is copied, as a returned one is.
+                if !self.is_local_var_expr(lhs) {
+                    self.store_string_owning(&lv.ptr, &src)?;
+                    return Ok(lv.ptr);
+                }
                 self.retain_string_at(&src)?;
                 self.release_string_at(&lv.ptr)?;
             }
