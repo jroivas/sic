@@ -172,8 +172,9 @@ keeps enabling it in 0.4.x a small step:
    is trivial. It is hot, so it measures SIC's speed early. It is small enough
    to finish in days and proves the wiring every later part reuses.
 2. **IR in SIC + an IR serialization.**
-   - **Format:** a binary IR format, with a writer and reader in both Rust and
-     SIC. It is also useful alone: `--emit-ir`, and reading a `.sir` file back.
+   - **Format:** `.sir`, CBOR with a top-level map (sic/design/sir.md), with a
+     writer and reader in both Rust and SIC. The Rust side ships in 0.3.2:
+     `--emit-sir`, and a `.sir` file as input.
    - **Test:** the round trip Rust → SIC → Rust must be identical.
    - **Why now:** every later part needs this boundary, and the IR (2.8k lines)
      is smaller and more stable than the AST.
