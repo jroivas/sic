@@ -17,6 +17,8 @@ run, for the images and the crates.
 |--------------|----------|---------------------|
 | Ubuntu 24.04 | `.deb`   | apt.llvm.org        |
 | Ubuntu 26.04 | `.deb`   | the Ubuntu archive  |
+| Debian 12    | `.deb`   | apt.llvm.org        |
+| Debian 13    | `.deb`   | apt.llvm.org        |
 | Fedora 43    | `.rpm`   | Fedora              |
 
 Fedora 42 has only LLVM 20, so it is not built.
@@ -52,10 +54,12 @@ every dependency, and compiles and runs the same programs.
 and the libc headers (`libc6-dev`, `glibc-devel`; Fedora's static libc for
 `-static`, `glibc-static`, is a recommended package), and `libLLVM` 21 for the
 LLVM back end (`libllvm21`; on Fedora `llvm-libs`, found by the RPM's automatic
-dependencies). On Ubuntu 24.04 add apt.llvm.org first:
+dependencies). On Ubuntu 24.04 and Debian add apt.llvm.org first, with the
+release's codename (`noble`, `bookworm`, `trixie`):
 
+    codename=noble
     curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
-    echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
+    echo "deb http://apt.llvm.org/$codename/ llvm-toolchain-$codename-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
     sudo apt update && sudo apt install ./sic_*.deb
 
 ## Reproducibility

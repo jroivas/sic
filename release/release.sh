@@ -5,7 +5,8 @@
 #   release/release.sh [REF] [options]
 #
 #   REF               a tag or commit (default HEAD); only committed files go in
-#   --distros LIST    comma-separated (default: all of: ubuntu-24.04,ubuntu-26.04,fedora-43)
+#   --distros LIST    comma-separated (default: all of: ubuntu-24.04,ubuntu-26.04,
+#                     debian-12,debian-13,fedora-43)
 #   --engine NAME     podman or docker (default: podman if installed)
 #   --out DIR         where packages go (default: release/out/sic-<version>)
 #   --lockfile FILE   build with this Cargo.lock (Cargo.lock is not committed:
@@ -27,7 +28,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 RUST_VERSION=1.99.0
 BACKENDS=cranelift,llvm
-ALL_DISTROS=ubuntu-24.04,ubuntu-26.04,fedora-43
+ALL_DISTROS=ubuntu-24.04,ubuntu-26.04,debian-12,debian-13,fedora-43
 
 ref=HEAD distros=$ALL_DISTROS engine="" out="" lockfile="" run_tests=0 verify=1 rebuild=0
 while [ $# -gt 0 ]; do
@@ -56,17 +57,29 @@ if [ -z "$engine" ]; then
     else echo "release.sh: needs podman or docker" >&2; exit 1; fi
 fi
 
+# What a clean Debian or Ubuntu system without LLVM 21 in its archive needs
+# first: apt.llvm.org for release $1 (its codename).
+llvm_apt() {
+    echo 'apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg >/dev/null && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/apt.llvm.org.asc && echo "deb http://apt.llvm.org/'"$1"'/ llvm-toolchain-'"$1"'-21 main" > /etc/apt/sources.list.d/llvm-21.list'
+}
+
 # Per distro: package format, the base image (for the clean-install check), the
 # dependencies a package declares, and what a clean system needs first.
 distro_info() {
     case "$1" in
         ubuntu-24.04) FORMAT=deb; BASE=docker.io/library/ubuntu:24.04
             DEB_DEPENDS="gcc, libc6-dev, libllvm21"; RPM_REQUIRES=""; RPM_RECOMMENDS=""
-            SETUP='apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg >/dev/null && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/apt.llvm.org.asc && echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" > /etc/apt/sources.list.d/llvm-21.list'
+            SETUP="$(llvm_apt noble)"
             INSTALL='apt-get update -qq && apt-get install -y -qq /pkg/*.deb >/dev/null' ;;
         ubuntu-26.04) FORMAT=deb; BASE=docker.io/library/ubuntu:26.04
             DEB_DEPENDS="gcc, libc6-dev, libllvm21"; RPM_REQUIRES=""; RPM_RECOMMENDS=""
             SETUP=':'
+            INSTALL='apt-get update -qq && apt-get install -y -qq /pkg/*.deb >/dev/null' ;;
+        debian-12|debian-13) FORMAT=deb
+            codename=bookworm; [ "$1" = debian-13 ] && codename=trixie
+            BASE=docker.io/library/debian:$codename
+            DEB_DEPENDS="gcc, libc6-dev, libllvm21"; RPM_REQUIRES=""; RPM_RECOMMENDS=""
+            SETUP="$(llvm_apt $codename)"
             INSTALL='apt-get update -qq && apt-get install -y -qq /pkg/*.deb >/dev/null' ;;
         fedora-43) FORMAT=rpm; BASE=registry.fedoraproject.org/fedora:43
             DEB_DEPENDS=""; RPM_REQUIRES="gcc glibc-devel"; RPM_RECOMMENDS="glibc-static"
