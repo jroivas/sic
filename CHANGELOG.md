@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.3.2 (unreleased)
+## 0.3.2 (2026-12-05)
+
+Lists without boxes, strings that own what they keep, and the IR as a file:
+what the compiler written in SIC (0.4, `sic/`) builds on.
 
 ### Compatibility
 
