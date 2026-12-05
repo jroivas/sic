@@ -15,7 +15,10 @@ the parts written so far in SIC (`SIC_PARTS`, `sic -print-parts`).
   build with it; it is as fast. Identifiers outside ASCII follow C11's
   Annex D, as GCC and Clang do ([sic/DIFFERENCES.md](sic/DIFFERENCES.md)).
 
-## 0.3.2 (unreleased)
+## 0.3.2 (2026-12-05)
+
+Lists without boxes, strings that own what they keep, and the IR as a file:
+what the compiler written in SIC (0.4, `sic/`) builds on.
 
 ### Compatibility
 
