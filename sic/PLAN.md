@@ -213,13 +213,15 @@ sic/
   check.sh         check.sh's release suites with the franken compiler
   target/          franken's build: target/release/sic (+ cargo-sic)
   lexer/           module `lexer`: lexer.sic, tests/
+  cbor/            module `cbor`: CBOR encoder and decoder, no IR (step 2)
   ir/              module `ir` (step 2)
   llvm/  opt/  parser/  lower/  driver/  ...
   franken/         Rust crate: siccomp crates by path + the SIC parts
     build.rs       links each built sic/<part> library, sets cfg(sic_<part>)
     src/main.rs    the driver library with SIC stages swapped in
     src/parts.rs   stage names, the default set, SIC_PARTS parsing
-  tests/           differential scripts (diff-lexer.sh, ...)
+  tests/           differential scripts (diff-lexer.sh, ...), library tests
+                   (cbor/cbor_test.sic, run by `sic/build.sh --test`)
 ```
 
 The order is `./build.sh` (siccomp/, as today), then `sic/build.sh`. The parts

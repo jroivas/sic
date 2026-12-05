@@ -1,0 +1,225 @@
+// Tests of module cbor (sic/cbor): RFC 8949's Appendix A examples in the
+// subset it supports, encoded and decoded, then skipping and the errors.
+//   SIC_MODULE_PATH=sic/cbor sic sic/tests/cbor/cbor_test.sic -o t && ./t
+import std;
+import cbor;
+
+static i32 g_run = 0;
+static i32 g_failed = 0;
+
+static void Check(bool ok, string what)
+{
+    g_run++;
+    if (!ok) {
+        g_failed++;
+        std::Println("FAIL {}", what);
+    }
+}
+
+static string Hex(std::buffer::Buffer *b)
+{
+    std::buffer::Buffer h;
+    string digits = "0123456789abcdef";
+    for (u64 i = 0; i < b->size; i++) {
+        h.push((u8)digits[b->data[i] >> 4]);
+        h.push((u8)digits[b->data[i] & 15]);
+    }
+    return h.view().dup;
+}
+
+static u8 HexDigit(u8 c) { return c <= '9' ? c - '0' : c - 'a' + 10; }
+
+// The bytes of hex text `h`, into `b`.
+static void Unhex(string h, std::buffer::Buffer *b)
+{
+    b->clear();
+    for (usize i = 0; i + 1 < h.size; i += 2)
+        b->push((u8)(HexDigit((u8)h[i]) << 4 | HexDigit((u8)h[i + 1])));
+}
+
+static void Encodes(cbor::Writer *w, string want, string what)
+{
+    string got = Hex(&w->buf);
+    Check(got == want && !w->failed, std::Fmt("encode {}: {} (want {})", what, got, want));
+    w->buf.clear();
+}
+
+static void TestIntegers()
+{
+    cbor::Writer w;
+    w.uint(0); Encodes(&w, "00", "0");
+    w.uint(1); Encodes(&w, "01", "1");
+    w.uint(10); Encodes(&w, "0a", "10");
+    w.uint(23); Encodes(&w, "17", "23");
+    w.uint(24); Encodes(&w, "1818", "24");
+    w.uint(25); Encodes(&w, "1819", "25");
+    w.uint(100); Encodes(&w, "1864", "100");
+    w.uint(1000); Encodes(&w, "1903e8", "1000");
+    w.uint(1000000); Encodes(&w, "1a000f4240", "1000000");
+    w.uint(1000000000000); Encodes(&w, "1b000000e8d4a51000", "1000000000000");
+    w.uint(18446744073709551615); Encodes(&w, "1bffffffffffffffff", "2^64-1");
+    w.integer(-1); Encodes(&w, "20", "-1");
+    w.integer(-10); Encodes(&w, "29", "-10");
+    w.integer(-100); Encodes(&w, "3863", "-100");
+    w.integer(-1000); Encodes(&w, "3903e7", "-1000");
+    w.integer(-9223372036854775807 - 1); Encodes(&w, "3b7fffffffffffffff", "-2^63");
+    w.integer(9223372036854775807); Encodes(&w, "1b7fffffffffffffff", "2^63-1");
+
+    std::buffer::Buffer b;
+    Unhex("1bffffffffffffffff", &b);
+    cbor::Reader r = cbor::Read(b.data, b.size);
+    Check(r.uint() == 18446744073709551615 && r.done(), "decode 2^64-1");
+    Unhex("3b7fffffffffffffff", &b);
+    r = cbor::Read(b.data, b.size);
+    Check(r.integer() == -9223372036854775807 - 1 && r.done(), "decode -2^63");
+    Unhex("3903e7", &b);
+    r = cbor::Read(b.data, b.size);
+    Check(r.integer() == -1000 && r.done(), "decode -1000");
+    Unhex("1903e8", &b);
+    r = cbor::Read(b.data, b.size);
+    Check(r.integer() == 1000 && r.done(), "decode 1000 as an integer");
+    // -2^64 and 2^63 don't fit an i64.
+    Unhex("3bffffffffffffffff", &b);
+    r = cbor::Read(b.data, b.size);
+    r.integer();
+    Check(r.failed && r.error == "an integer out of range at byte 9", std::Fmt("-2^64: {}", r.error));
+    Unhex("1b8000000000000000", &b);
+    r = cbor::Read(b.data, b.size);
+    r.integer();
+    Check(r.failed, "2^63 as an integer");
+}
+
+static void TestSimple()
+{
+    cbor::Writer w;
+    w.boolean(false); Encodes(&w, "f4", "false");
+    w.boolean(true); Encodes(&w, "f5", "true");
+    w.null(); Encodes(&w, "f6", "null");
+
+    std::buffer::Buffer b;
+    Unhex("f4f5f6", &b);
+    cbor::Reader r = cbor::Read(b.data, b.size);
+    Check(!r.boolean() && r.boolean() && r.at_null(), "decode false, true, null");
+    r.null();
+    Check(r.done() && !r.failed, "after null");
+}
+
+static void TestStrings()
+{
+    cbor::Writer w;
+    u8 four[4] = {1, 2, 3, 4};
+    w.bytes(four, 0); Encodes(&w, "40", "h''");
+    w.bytes(four, 4); Encodes(&w, "4401020304", "h'01020304'");
+    w.text(""); Encodes(&w, "60", "\"\"");
+    w.text("a"); Encodes(&w, "6161", "\"a\"");
+    w.text("IETF"); Encodes(&w, "6449455446", "\"IETF\"");
+    w.text("\"\\"); Encodes(&w, "62225c", "quote, backslash");
+    w.text("ü"); Encodes(&w, "62c3bc", "ü");
+    w.text("水"); Encodes(&w, "63e6b0b4", "水");
+    // A 24-byte string takes a one-byte length.
+    w.text("abcdefghijklmnopqrstuvwx"); Encodes(&w, "78186162636465666768696a6b6c6d6e6f707172737475767778", "24 bytes");
+
+    std::buffer::Buffer b;
+    Unhex("6449455446" "4401020304" "60", &b);
+    cbor::Reader r = cbor::Read(b.data, b.size);
+    Check(r.text() == "IETF", "decode \"IETF\"");
+    string h = r.bytes();
+    Check(h.size == 4 && h[0] == 1 && h[3] == 4, "decode h'01020304'");
+    Check(r.text() == "" && r.done() && !r.failed, "decode \"\"");
+}
+
+static void TestContainers()
+{
+    cbor::Writer w;
+    w.array(0); Encodes(&w, "80", "[]");
+    w.array(3); w.uint(1); w.uint(2); w.uint(3); Encodes(&w, "83010203", "[1, 2, 3]");
+    w.array(3); w.uint(1); w.array(2); w.uint(2); w.uint(3); w.array(2); w.uint(4); w.uint(5);
+    Encodes(&w, "8301820203820405", "[1, [2, 3], [4, 5]]");
+    w.array(25);
+    for (u64 i = 1; i <= 25; i++) w.uint(i);
+    Encodes(&w, "98190102030405060708090a0b0c0d0e0f101112131415161718181819", "[1, ..., 25]");
+    w.map(0); Encodes(&w, "a0", "{}");
+    w.map(2); w.uint(1); w.uint(2); w.uint(3); w.uint(4); Encodes(&w, "a201020304", "{1: 2, 3: 4}");
+    w.map(2); w.text("a"); w.uint(1); w.text("b"); w.array(2); w.uint(2); w.uint(3);
+    Encodes(&w, "a26161016162820203", "{\"a\": 1, \"b\": [2, 3]}");
+    w.tag(1); w.uint(1363896240); Encodes(&w, "c11a514b67b0", "1(1363896240)");
+    w.tag(cbor::SelfDescribe); w.map(0); Encodes(&w, "d9d9f7a0", "55799({})");
+
+    std::buffer::Buffer b;
+    Unhex("d9d9f7" "a26161016162820203", &b);
+    cbor::Reader r = cbor::Read(b.data, b.size);
+    Check(r.tag() == cbor::SelfDescribe, "decode the self-describe tag");
+    Check(r.map() == 2 && r.text() == "a" && r.uint() == 1, "decode {\"a\": 1, ...");
+    Check(r.text() == "b" && r.array() == 2 && r.uint() == 2 && r.uint() == 3, "decode ..., \"b\": [2, 3]}");
+    Check(r.done() && !r.failed, "decode the map to its end");
+}
+
+static void TestSkipping()
+{
+    std::buffer::Buffer b;
+    // [1, [2, 3], {"a": h'01'}, 1(null), "x", false], then 7.
+    Unhex("86" "01" "820203" "a1616141" "01" "c1f6" "6178" "f4" "07", &b);
+    cbor::Reader r = cbor::Read(b.data, b.size);
+    r.skip();
+    Check(!r.failed && r.uint() == 7 && r.done(), std::Fmt("skip a nested array: {}", r.error));
+    // An array of 2 with only [[1, 2]] in it.
+    Unhex("8281820102", &b);
+    r = cbor::Read(b.data, b.size);
+    r.skip();
+    Check(r.failed && r.error == "the data ends inside an item at byte 5", std::Fmt("skip a short array: {}", r.error));
+    Unhex("830102", &b);
+    r = cbor::Read(b.data, b.size);
+    r.skip();
+    Check(r.failed && r.error == "more items than the data holds at byte 1", std::Fmt("skip 3 items in 2 bytes: {}", r.error));
+    // A count bigger than the data could hold.
+    Unhex("9bffffffffffffffff00", &b);
+    r = cbor::Read(b.data, b.size);
+    r.skip();
+    Check(r.failed && r.error == "more items than the data holds at byte 9", std::Fmt("skip a huge count: {}", r.error));
+}
+
+static void TestErrors()
+{
+    std::buffer::Buffer b;
+    Unhex("9f01ff", &b);    // an indefinite-length array
+    cbor::Reader r = cbor::Read(b.data, b.size);
+    r.array();
+    Check(r.failed && r.error == "an indefinite length at byte 0", std::Fmt("indefinite: {}", r.error));
+    Unhex("1c", &b);
+    r = cbor::Read(b.data, b.size);
+    r.uint();
+    Check(r.error == "a reserved head at byte 0", std::Fmt("reserved: {}", r.error));
+    Unhex("f93c00", &b);    // the half float 1.0
+    r = cbor::Read(b.data, b.size);
+    r.skip();
+    Check(r.error == "a float or an unsupported simple value at byte 0", std::Fmt("float: {}", r.error));
+    Unhex("1a0001", &b);
+    r = cbor::Read(b.data, b.size);
+    r.uint();
+    Check(r.error == "the data ends inside a head at byte 1", std::Fmt("short head: {}", r.error));
+    Unhex("63616263", &b);
+    r = cbor::Read(b.data, b.size);
+    r.uint();
+    Check(r.error == "an unsigned integer expected at byte 0", std::Fmt("wrong type: {}", r.error));
+    // After a failure every read gives nothing, and the first error stays.
+    Check(r.text() == "" && r.uint() == 0 && r.error == "an unsigned integer expected at byte 0", "after a failure");
+    Unhex("6461", &b);
+    r = cbor::Read(b.data, b.size);
+    r.text();
+    Check(r.error == "a text string longer than the data at byte 1", std::Fmt("long text: {}", r.error));
+    r = cbor::Read(b.data, 0);
+    r.map();
+    Check(r.error == "a map expected, the data ends at byte 0", std::Fmt("empty: {}", r.error));
+}
+
+int main()
+{
+    TestIntegers();
+    TestSimple();
+    TestStrings();
+    TestContainers();
+    TestSkipping();
+    TestErrors();
+    std::Println("Passed {}/{}", g_run - g_failed, g_run);
+    return g_failed == 0 ? 0 : 1;
+}

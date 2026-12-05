@@ -4,7 +4,8 @@
 #
 #   sic/build.sh [release|debug] [--backend llvm,cranelift] [--test]
 #
-# --test also runs franken's tests (those of the parts' Rust side).
+# --test also runs franken's tests (those of the parts' Rust side) and the
+# tests of the libraries the parts use (sic/tests/<name>/).
 # The bootstrap compiler is siccomp/'s ($SIC_BOOT overrides it): build it first
 # with ./build.sh, which also installs the std sysroot both compilers use. The
 # back ends default to the bootstrap's, in its order (the first is the default).
@@ -33,6 +34,15 @@ BOOT="${SIC_BOOT:-$ROOT/siccomp/target/$PROFILE/sic}"
 [ -x "$BOOT" ] || { echo "sic/build.sh: no bootstrap compiler at $BOOT: build it with ./build.sh $PROFILE" >&2; exit 1; }
 echo ">> bootstrap: $BOOT ($("$BOOT" --version | head -1))"
 [ -n "$BACKENDS" ] || BACKENDS="$("$BOOT" -print-backends | paste -sd, -)"
+
+# The libraries the parts import, in sic/<name>/: plain SIC modules, which
+# the parts find through SIC_MODULE_PATH.
+LIBS=(cbor)
+for lib in "${LIBS[@]}"; do
+    echo ">> building module $lib"
+    "$BOOT" -O2 -g --emit-module "$ROOT/sic/$lib"
+done
+export SIC_MODULE_PATH="$(printf "$ROOT/sic/%s:" "${LIBS[@]}")${SIC_MODULE_PATH:-}"
 
 # The parts, in sic/<part>/ (franken/build.rs and src/parts.rs list them too).
 PARTS=(lexer)
@@ -63,7 +73,18 @@ export CARGO_TARGET_DIR="$ROOT/sic/target"
 CARGO_FLAGS=(--manifest-path "$F/Cargo.toml" --no-default-features --features "$BACKENDS")
 [ "$PROFILE" = release ] && CARGO_FLAGS+=(--release)
 cargo build "${CARGO_FLAGS[@]}"
-[ -n "$TEST" ] && cargo test "${CARGO_FLAGS[@]}"
+if [ -n "$TEST" ]; then
+    cargo test "${CARGO_FLAGS[@]}"
+    # The libraries' own tests, sic/tests/<name>/<name>_test.sic.
+    for lib in "${LIBS[@]}"; do
+        t="$(mktemp)"
+        "$BOOT" -O2 "$ROOT/sic/tests/$lib/${lib}_test.sic" -o "$t"
+        out="$("$t")" && ok=1 || ok=0
+        rm -f "$t"
+        echo ">> module $lib: $out"
+        [ "$ok" = 1 ] || exit 1
+    done
+fi
 
 T="$CARGO_TARGET_DIR/$PROFILE"
 # The module sysroot sic finds at <exe>/../lib/sic: the one ./build.sh installed.
