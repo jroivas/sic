@@ -27,6 +27,16 @@
   over it is a loop over the elements, and a list that changes length inside it
   stops the program ("list changed during iteration").
 
+### Tools
+
+- **`.sir`, the IR as a file** (doc/backends.md): `sic --emit-sir` writes the
+  IR after the optimizer as CBOR, and a `.sir` input is compiled from there
+  (`sic -O2 -c prog.sir` gives the object of `sic -O2 -c prog.c`); `--emit-ir`
+  on one prints it as text. The format is the boundary
+  between the compiler's parts that 0.4.0's compiler in SIC will use.
+  `SIC_SIR_ROUNDTRIP=rust` passes every compile through it, to check it loses
+  nothing.
+
 ### Fixes
 
 - A string stored into a struct field (also `p->s = …` and a brace
