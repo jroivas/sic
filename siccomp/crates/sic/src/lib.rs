@@ -159,6 +159,10 @@ struct Args {
     #[arg(long = "emit-sir")]
     emit_sir: bool,
 
+    /// Print a `.sir` file's CBOR as annotated diagnostic notation
+    #[arg(long = "dump-sir")]
+    dump_sir: bool,
+
     /// Compile to assembler text (GNU as syntax), do not assemble or link
     #[arg(short = 'S')]
     emit_asm: bool,
@@ -2324,6 +2328,19 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // ── Show a .sir file's CBOR (--dump-sir) ───────────────────────────────────
+    if args.dump_sir {
+        for src in &sources {
+            let bytes = fs::read(src).map_err(|e| format!("{}: {}", src, e))?;
+            let text = sic_sir::dump(&bytes).map_err(|e| format!("{}: {}", src, e))?;
+            match &args.output {
+                Some(out) if sources.len() == 1 && out != "-" => fs::write(out, &text)?,
+                _ => print!("{}", text),
+            }
+        }
+        return Ok(());
+    }
+
     // ── Emit serialized IR (--emit-sir) ────────────────────────────────────────
     if args.emit_sir {
         for src in &sources {
@@ -2344,7 +2361,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             let ir_module = build_ir(src, args)?;
             let ir_text = print_module(&ir_module);
             match &args.output {
-                Some(out) if sources.len() == 1 => fs::write(out, &ir_text)?,
+                Some(out) if sources.len() == 1 && out != "-" => fs::write(out, &ir_text)?,
                 _ => print!("{}", ir_text),
             }
         }

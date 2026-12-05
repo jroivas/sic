@@ -103,6 +103,7 @@ compiler in SIC reads and writes it too:
     $ sic -O2 --emit-sir prog.c          # prog.sir
     $ sic -O2 -c prog.sir                # the same prog.o as `sic -O2 -c prog.c`
     $ sic --emit-ir prog.sir             # the IR as text
+    $ sic --dump-sir prog.sir            # the CBOR itself, annotated
 
 - **A `.sir` input** goes straight to the back end: the optimizer already ran
   when it was written, so give it the same `-O`. The back-end options (`-g`,
@@ -112,6 +113,14 @@ compiler in SIC reads and writes it too:
 - **Any CBOR tool reads it** (`cbor2-cli`, cbor.me): a map at the top
   (`functions`, `globals`, `types`, `strings`, …), arrays below. The same module
   always gives the same bytes.
+- **`--dump-sir`** prints the file's CBOR in diagnostic notation (RFC 8949
+  §8), one table entry, instruction or field per line, with what the indexes
+  and tags stand for as `#` comments:
+
+        [1, 11, 10, 21],                    # %11 = Load %10, i32
+        [9, 12, 0, 11, [3, [0, 1]], 21],    # %12 = Cmp IEq %11, 1, i32
+
+  It is for looking at the format itself; `--emit-ir` shows the IR.
 - **`SIC_SIR_ROUNDTRIP=rust`** in the environment passes every compile's IR
   through the format, after lowering and after the optimizer: written, read
   back and written again (the two must be the same bytes), and compiled from

@@ -845,5 +845,8 @@ pub fn read(data: &[u8], target: &Target) -> R<Module> {
     Ok(m)
 }
 
+mod dump;
+pub use dump::dump;
+
 #[cfg(test)]
 mod tests;
