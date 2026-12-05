@@ -63,8 +63,9 @@ The target is recorded only to refuse a mismatch.
 7. **A subset of CBOR:** unsigned and negative integers, byte strings, text
    strings (valid UTF-8), arrays, `false`, `true`, `null`, one map (the top
    level, string keys), and the self-describe tag 55799 once, at the start.
-   No other tags, no floats, no indefinite lengths. A reader refuses anything
-   else.
+   No other tags, no floats, no indefinite lengths. A reader refuses other
+   item types where it expects these; it does not check that the encoding is
+   the shortest (the writers' tests do).
 
 ## Extensibility
 
@@ -393,7 +394,7 @@ In siccomp's driver (0.3.2), so franken has them too:
   compile in a build), at the two boundaries later steps use, after lowering
   and after the IR passes:
   - `rust`: the module is written and read back, and written again: the two
-    byte buffers must be equal (a difference is an error, exit 2);
+    byte buffers must be equal (a difference fails the compile);
   - `sic` (franken only, 0.4.0): written by Rust, read by SIC, written by SIC,
     the two byte buffers compared, then read back by Rust;
   - unset: nothing, as today.
@@ -420,9 +421,22 @@ In siccomp's driver (0.3.2), so franken has them too:
    tag or a higher `version`, it refuses with a message naming it. A hand-made
    file with `functions2` in place of `functions` is refused, not read as a
    module with no code.
-6. **Cost:** the time and size of `.sir` for SQLite, written down in this
-   document once measured. Expected: a write and read well under 5% of the
-   compile.
+6. **Cost:** the time and size of `.sir` for SQLite, below.
+
+### Measured (2026-12-05, SQLite amalgamation, 9.5 MB of C)
+
+| | `-O0` | `-O2` |
+|---|---|---|
+| compile | 4.39 s, 651 MB | 9.39 s, 792 MB |
+| with `SIC_SIR_ROUNDTRIP=rust` (6 encodes/decodes) | 5.51 s, 1005 MB | 10.19 s, 1196 MB |
+| `.sir` size (gzip) | 4.3 MB (1.9 MB) | 5.2 MB (2.3 MB) |
+| compiling the `.sir` | 2.33 s | 2.06 s |
+
+A write and a read take about 0.37 s: 8% of an `-O0` compile, 4% of `-O2`,
+more than the 5% hoped for at `-O0`. Most of it, and the memory, is the
+`cbor2::Value` tree; the open question on speed below has the fix if it
+matters. Objects are the same with and without the round trip, and from the
+`.sir`.
 
 ## Plan
 
