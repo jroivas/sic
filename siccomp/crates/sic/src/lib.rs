@@ -154,6 +154,11 @@ struct Args {
     #[arg(long = "emit-ir")]
     emit_ir: bool,
 
+    /// Write the IR after the optimizer as `.sir` (CBOR) instead of compiling;
+    /// a `.sir` input is compiled from there
+    #[arg(long = "emit-sir")]
+    emit_sir: bool,
+
     /// Compile to assembler text (GNU as syntax), do not assemble or link
     #[arg(short = 'S')]
     emit_asm: bool,
@@ -1165,7 +1170,41 @@ fn tokenize_response(s: &str) -> Vec<String> {
 fn is_link_input(path: &str, args: &Args) -> bool {
     if args.x_inputs.contains_key(path) || path == "-" { return false; }
     let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
-    !matches!(ext, "c" | "i" | "h" | "sic" | "s" | "S" | "sx")
+    !matches!(ext, "c" | "i" | "h" | "sic" | "s" | "S" | "sx" | "sir")
+}
+
+/// The target `.sir` records and checks: the IR is target-shaped.
+fn sir_target() -> sic_sir::Target {
+    let ptr_size = sic_frontend::target::ptr_size();
+    let triple = if ptr_size == 4 { "i386-unknown-linux-gnu".to_string() } else { target_triple() };
+    sic_sir::Target { triple, ptr_size }
+}
+
+/// What writes `.sir`: this compiler.
+fn sir_producer() -> String { format!("sic {}", env!("CARGO_PKG_VERSION")) }
+
+/// `SIC_SIR_ROUNDTRIP=rust`: pass the module through `.sir` (written, read back,
+/// written again: the two must be the same bytes) and go on with what was read,
+/// so a build shows that the format loses nothing (sic/design/sir.md).
+fn sir_roundtrip(m: &mut sic_ir::Module) -> Result<(), Box<dyn std::error::Error>> {
+    let Ok(mode) = std::env::var("SIC_SIR_ROUNDTRIP") else { return Ok(()) };
+    match mode.as_str() {
+        "" => Ok(()),
+        "rust" => {
+            let (t, p) = (sir_target(), sir_producer());
+            let bytes = sic_sir::write(m, &t, &p);
+            let back = sic_sir::read(&bytes, &t).map_err(|e| format!("SIC_SIR_ROUNDTRIP: reading back: {}", e))?;
+            let again = sic_sir::write(&back, &t, &p);
+            if again != bytes {
+                let at = bytes.iter().zip(&again).position(|(a, b)| a != b).unwrap_or(bytes.len().min(again.len()));
+                return Err(format!("SIC_SIR_ROUNDTRIP: module `{}` written again differs at byte {} of {}",
+                    m.name, at, bytes.len()).into());
+            }
+            *m = back;
+            Ok(())
+        }
+        other => Err(format!("SIC_SIR_ROUNDTRIP={}: unknown mode (this sic has `rust`)", other).into()),
+    }
 }
 
 /// An assembly source (`.s` = plain, `.S`/`.sx` = needs the C preprocessor, or
@@ -1541,6 +1580,11 @@ fn lower_tu_once(
 
 /// Compile one C source through the front end to an IR module.
 fn build_ir(path: &str, args: &Args) -> Result<sic_ir::Module, Box<dyn std::error::Error>> {
+    // `.sir`: the IR as written after the optimizer; on to the back end.
+    if path.ends_with(".sir") {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {}", path, e))?;
+        return sic_sir::read(&bytes, &sir_target()).map_err(|e| format!("{}: {}", path, e).into());
+    }
     let (tu, lang) = parse_source(path, args)?;
     let module_name = PathBuf::from(path)
         .file_stem()
@@ -1571,6 +1615,7 @@ fn build_ir(path: &str, args: &Args) -> Result<sic_ir::Module, Box<dyn std::erro
         m.hidden_symbols.extend(defined);
     }
 
+    sir_roundtrip(&mut ir_module)?;
     // Typed IR optimization stage (post-lowering, pre-codegen).
     (stages().ir_passes)(&mut ir_module, &pass_config(args));
 
@@ -1579,6 +1624,7 @@ fn build_ir(path: &str, args: &Args) -> Result<sic_ir::Module, Box<dyn std::erro
     }
     // Inline-asm `"i"` operands that only optimization made constant.
     sic_opt::ir::asm_imm::specialize_asm(&mut ir_module)?;
+    sir_roundtrip(&mut ir_module)?;
     Ok(ir_module)
 }
 
@@ -1798,9 +1844,11 @@ fn emit_folder_module(dir: &str, args: &Args) -> Result<(), Box<dyn std::error::
 
     // Lower the combined unit once so intra-module references across files resolve.
     let mut ir_module = lower_tu(&combined, sic_frontend::Lang::Sic, &name, args)?;
+    sir_roundtrip(&mut ir_module)?;
     // A module is optimized like any other unit: `-O2 --emit-module`.
     (stages().ir_passes)(&mut ir_module, &pass_config(args));
     sic_opt::ir::asm_imm::specialize_asm(&mut ir_module)?;
+    sir_roundtrip(&mut ir_module)?;
 
     // Codegen to a temp object and archive it into `lib<name>.a`. The object
     // also goes into `lib<name>.so`: code for a shared library (`-fPIC`), whose
@@ -2272,6 +2320,20 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 _ => PathBuf::from(src).with_extension("s").to_string_lossy().into_owned(),
             };
             if out == "-" { print!("{}", text); } else { fs::write(&out, text)?; }
+        }
+        return Ok(());
+    }
+
+    // ── Emit serialized IR (--emit-sir) ────────────────────────────────────────
+    if args.emit_sir {
+        for src in &sources {
+            let ir_module = build_ir(src, args)?;
+            let bytes = sic_sir::write(&ir_module, &sir_target(), &sir_producer());
+            let out = match &args.output {
+                Some(o) if sources.len() == 1 => o.clone(),
+                _ => PathBuf::from(src).with_extension("sir").to_string_lossy().into_owned(),
+            };
+            if out == "-" { std::io::stdout().write_all(&bytes)?; } else { fs::write(&out, &bytes)?; }
         }
         return Ok(());
     }

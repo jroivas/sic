@@ -1,0 +1,10 @@
+[package]
+name = "sic-sir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# `.sir`: sic's IR serialized as CBOR (sic/design/sir.md).
+[dependencies]
+sic-ir = { path = "../sic-ir" }
+cbor2 = "1.2"

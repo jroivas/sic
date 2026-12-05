@@ -22,6 +22,7 @@ llvm = ["dep:sic-llvm"]
 sic-ir        = { path = "../sic-ir" }
 sic-frontend  = { path = "../sic-frontend" }
 sic-opt       = { path = "../sic-opt" }
+sic-sir       = { path = "../sic-sir" }
 sic-cranelift = { path = "../sic-cranelift", optional = true }
 sic-llvm      = { path = "../sic-llvm", optional = true }
 sic-link      = { path = "../sic-link" }
