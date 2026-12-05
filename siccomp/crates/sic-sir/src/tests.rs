@@ -239,3 +239,15 @@ fn what_a_reader_must_not_ignore_is_refused() {
     let other = Target { triple: "i386-unknown-linux-gnu".into(), ptr_size: 4 };
     assert!(read(&write(&m, &target(), "test"), &other).unwrap_err().contains("i386"));
 }
+
+#[test]
+fn the_dump_names_every_instruction() {
+    let text = crate::dump(&write(&every_variant(), &target(), "test")).unwrap();
+    let comments: Vec<&str> = text.lines().filter_map(|l| l.split_once("  # ").map(|(_, c)| c)).collect();
+    for (name, _) in crate::dump::INSTRS.iter().chain(&crate::dump::TERMS) {
+        assert!(comments.iter().any(|c| c.split(' ').any(|w| w == *name)), "{} is not in the dump", name);
+    }
+    for c in &comments {
+        assert!(!c.contains('?') && !c.contains("unknown tag"), "unresolved: {}", c);
+    }
+}

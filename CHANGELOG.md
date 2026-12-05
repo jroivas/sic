@@ -47,7 +47,8 @@ the parts written so far in SIC (`SIC_PARTS`, `sic -print-parts`).
 - **`.sir`, the IR as a file** (doc/backends.md, sic/design/sir.md): `sic
   --emit-sir` writes the IR after the optimizer as CBOR, and a `.sir` input is
   compiled from there (`sic -O2 -c prog.sir` gives the object of `sic -O2 -c
-  prog.c`); `--emit-ir` on one prints it as text. The format is the boundary
+  prog.c`); `--emit-ir` on one prints it as text, and `--dump-sir` its CBOR,
+  with the indexes and tags explained in comments. The format is the boundary
   between the compiler's parts that 0.4.0's compiler in SIC will use.
   `SIC_SIR_ROUNDTRIP=rust` passes every compile through it, to check it loses
   nothing.
@@ -60,6 +61,8 @@ the parts written so far in SIC (`SIC_PARTS`, `sic -print-parts`).
   It now owns a copy, as a returned string did. A view of any `char*` but a
   literal or a parameter is copied that way, as its buffer's lifetime is
   unknown (`string s = p; return s;` with a local `char *p` copies too).
+- `--emit-ir -o -` wrote a file named `-`; it now prints to stdout, as `-S
+  -o -` does.
 
 ## 0.3.1 (2026-12-02)
 
