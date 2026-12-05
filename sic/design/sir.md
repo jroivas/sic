@@ -390,6 +390,8 @@ In siccomp's driver (0.3.2), so franken has them too:
   `sic -O2 -c a.c`.
 - **`--emit-ir` on a `.sir` input** prints it as text: the way to look at what
   a SIC part wrote.
+- **`--dump-sir`** prints the CBOR itself in diagnostic notation, with the
+  indexes and tags resolved in `#` comments: the way to look at the encoding.
 - **`SIC_SIR_ROUNDTRIP`** (environment, like `SIC_PARTS`, to reach every
   compile in a build), at the two boundaries later steps use, after lowering
   and after the IR passes:
