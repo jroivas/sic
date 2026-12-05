@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/sic-ir",
+    "crates/sic-sir",
     "crates/sic-frontend",
     "crates/sic-opt",
     "crates/sic-cranelift",
@@ -13,6 +14,7 @@ members = [
 # All but sic-llvm, which needs LLVM: `./build.sh --backend llvm` asks for it.
 default-members = [
     "crates/sic-ir",
+    "crates/sic-sir",
     "crates/sic-frontend",
     "crates/sic-opt",
     "crates/sic-cranelift",

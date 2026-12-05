@@ -101,6 +101,17 @@ impl Function {
         }
     }
 
+    /// The next value and block ids `alloc_val` / `alloc_block` hand out: what a
+    /// serialized function keeps (`.sir`), so passes after reading it allocate
+    /// fresh ids.
+    pub fn next_ids(&self) -> (u32, u32) { (self.next_val_id, self.next_block_id) }
+
+    /// Restore [`Function::next_ids`] (reading `.sir`).
+    pub fn set_next_ids(&mut self, val: u32, block: u32) {
+        self.next_val_id = val;
+        self.next_block_id = block;
+    }
+
     pub fn alloc_val(&mut self) -> ValId {
         let id = self.next_val_id;
         self.next_val_id += 1;

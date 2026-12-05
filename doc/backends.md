@@ -92,3 +92,28 @@ gcc on `PATH`, as before.
   (`gcc-multilib`).
 
 Not there yet: the SIC language's `std` is not built for i386.
+
+## The IR as a file: `.sir`
+
+What the front end hands a back end, sic's IR, can be written out and compiled
+later. A `.sir` file is that IR as CBOR (RFC 8949), after the optimizer. Its
+format is specified in sic/design/sir.md of the main branch, where 0.4.0's
+compiler in SIC reads and writes it too:
+
+    $ sic -O2 --emit-sir prog.c          # prog.sir
+    $ sic -O2 -c prog.sir                # the same prog.o as `sic -O2 -c prog.c`
+    $ sic --emit-ir prog.sir             # the IR as text
+
+- **A `.sir` input** goes straight to the back end: the optimizer already ran
+  when it was written, so give it the same `-O`. The back-end options (`-g`,
+  `-fPIC`, the mitigations, `-fbackend=`) are the command line's.
+- **It is for one target:** the file records the triple and the pointer size,
+  and sic refuses one written for another (`-m32` or not).
+- **Any CBOR tool reads it** (`cbor2-cli`, cbor.me): a map at the top
+  (`functions`, `globals`, `types`, `strings`, …), arrays below. The same module
+  always gives the same bytes.
+- **`SIC_SIR_ROUNDTRIP=rust`** in the environment passes every compile's IR
+  through the format, after lowering and after the optimizer: written, read
+  back and written again (the two must be the same bytes), and compiled from
+  what was read. A build with it gives the same objects as without; it shows
+  the format loses nothing.
