@@ -179,6 +179,12 @@ keeps enabling it in 0.4.x a small step:
    - **Why now:** every later part needs this boundary, and the IR (2.8k lines)
      is smaller and more stable than the AST.
    - **Cranelift:** the serialization is what keeps the door open for it.
+   - **Status (2026-12-06):** modules `cbor` and `ir` done
+     (sic/design/ir.md). The SIC reader and writer give Rust's bytes for
+     every compile test at `-O0 -g` and `-O2`, the SQLite amalgamation, the
+     SIC modules and sic-sir's every-variant module
+     (`sic/tests/ir/roundtrip.sh`). Still to do: `SIC_SIR_ROUNDTRIP=sic` in
+     franken (sir.md's tests 3 and 4 through the driver).
 3. **LLVM back end** over LLVM-C, diffed by the LLVM IR text it prints against
    sic-llvm's.
 4. **Optimizer passes**, one at a time: IR in, IR out, diffed.
@@ -214,14 +220,15 @@ sic/
   target/          franken's build: target/release/sic (+ cargo-sic)
   lexer/           module `lexer`: lexer.sic, tests/
   cbor/            module `cbor`: CBOR encoder and decoder, no IR (step 2)
-  ir/              module `ir` (step 2)
+  ir/              module `ir`: the IR's types, ReadSir and WriteSir (step 2)
   llvm/  opt/  parser/  lower/  driver/  ...
   franken/         Rust crate: siccomp crates by path + the SIC parts
     build.rs       links each built sic/<part> library, sets cfg(sic_<part>)
     src/main.rs    the driver library with SIC stages swapped in
     src/parts.rs   stage names, the default set, SIC_PARTS parsing
   tests/           differential scripts (diff-lexer.sh, ...), library tests
-                   (cbor/cbor_test.sic, run by `sic/build.sh --test`)
+                   (<lib>/<lib>_test.sic, run by `sic/build.sh --test`;
+                   ir/roundtrip.sh, `.sir` byte for byte against Rust)
 ```
 
 The order is `./build.sh` (siccomp/, as today), then `sic/build.sh`. The parts
@@ -303,6 +310,11 @@ when it blocks a part. Some will show up soon:
   needs generic containers of refcounted structs.
 - `--emit-crate` support for a struct with list fields still has to be checked
   (step 6).
+- A folder module's files don't see each other's struct types (a field of a
+  type from a sibling file is a parse error), only functions. Module `ir` is
+  one file for now.
+- Imported enum variants shadow functions of the same name (`cbor::Major::Map`
+  hid a test's `Map()`); harmless, but surprising.
 
 ## Done when (0.4.0)
 

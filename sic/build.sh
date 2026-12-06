@@ -37,12 +37,13 @@ echo ">> bootstrap: $BOOT ($("$BOOT" --version | head -1))"
 
 # The libraries the parts import, in sic/<name>/: plain SIC modules, which
 # the parts find through SIC_MODULE_PATH.
-LIBS=(cbor)
+# In order: a library may import the ones before it.
+LIBS=(cbor ir)
+export SIC_MODULE_PATH="$(printf "$ROOT/sic/%s:" "${LIBS[@]}")${SIC_MODULE_PATH:-}"
 for lib in "${LIBS[@]}"; do
     echo ">> building module $lib"
     "$BOOT" -O2 -g --emit-module "$ROOT/sic/$lib"
 done
-export SIC_MODULE_PATH="$(printf "$ROOT/sic/%s:" "${LIBS[@]}")${SIC_MODULE_PATH:-}"
 
 # The parts, in sic/<part>/ (franken/build.rs and src/parts.rs list them too).
 PARTS=(lexer)
@@ -75,11 +76,12 @@ CARGO_FLAGS=(--manifest-path "$F/Cargo.toml" --no-default-features --features "$
 cargo build "${CARGO_FLAGS[@]}"
 if [ -n "$TEST" ]; then
     cargo test "${CARGO_FLAGS[@]}"
-    # The libraries' own tests, sic/tests/<name>/<name>_test.sic.
+    # The libraries' own tests, sic/tests/<name>/<name>_test.sic, given the
+    # .sir files beside them.
     for lib in "${LIBS[@]}"; do
         t="$(mktemp)"
         "$BOOT" -O2 "$ROOT/sic/tests/$lib/${lib}_test.sic" -o "$t"
-        out="$("$t")" && ok=1 || ok=0
+        out="$("$t" $(compgen -G "$ROOT/sic/tests/$lib/*.sir"))" && ok=1 || ok=0
         rm -f "$t"
         echo ">> module $lib: $out"
         [ "$ok" = 1 ] || exit 1

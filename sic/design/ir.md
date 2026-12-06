@@ -209,6 +209,33 @@ struct Module {
   an insertion moves every later block. Rejected for now; a pass that wants
   it can build it.
 
+## As implemented (2026-12-06)
+
+`sic/ir/ir.sic`, one file: a folder module's files don't share struct types
+yet (PLAN.md, language gaps). Where it differs from the sketches above:
+
+- **Optional integers** are `OptInt {has, v}`; a struct's and union's
+  per-field lists and a function type's parameters are `Range`s in
+  `Module.opts` (the optional ones) and `Module.nums` (the rest), one range per
+  Rust list, so `[]` stays apart from `[null, null]`.
+- **Names that are C keywords** got a prefix: `Type.is_signed`,
+  `Global.is_thread_local`.
+- **The target** is in the module: `ReadSir` puts the file's triple, pointer
+  size and producer in `m->target`, `m->ptr_size`, `m->producer` for the
+  caller to check, and `WriteSir(m, producer, out)` writes them. A module
+  read and written again gives the same bytes.
+- **The module metadata** is lists of small structs (`Pair`, `NamedType`,
+  `EnumExport` with its variants in a separate list, ...), no list inside a
+  list element.
+- **Strings:** `ReadSir` keeps the file's string table as `Module.strings`, so
+  an instruction's `str` is the file's index; the writer renumbers by first
+  use.
+- **Tests:** `sic/tests/ir/ir_test.sic` (built-in cases and refusals, then
+  `.sir` files given as arguments) and `roundtrip.sh`, which round-trips the
+  compile tests and SQLite. `every_variant.sir` is sic-sir's test module, with
+  every instruction, type, constant and top-level key, written by
+  `SIC_SIR_EVERY_VARIANT=<path> cargo test -p sic-sir`.
+
 ## Decisions on the open questions
 
 - **`Val` is 16 bytes,** with `bits`: an `Int` operand needs no lookup. If

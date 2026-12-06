@@ -1,0 +1,233 @@
+// Tests of module ir (sic/ir): a module built here is written, read back and
+// written again, and the reader refuses broken files. Then each argument is a
+// `.sir` file Rust wrote (sic --emit-sir, or every_variant.sir: sic-sir's
+// module with every variant and key), read and written again by SIC, which
+// must give the same bytes (sic/design/sir.md, test 3). roundtrip.sh runs it
+// on the compile tests and the SQLite amalgamation.
+//   SIC_MODULE_PATH=sic/cbor:sic/ir sic sic/tests/ir/ir_test.sic -o t && ./t [file.sir...]
+import std;
+import cbor;
+import ir;
+
+extern unsigned long strlen(const char *s);
+
+static i32 g_run = 0;
+static i32 g_failed = 0;
+
+static void Check(bool ok, string what)
+{
+    g_run++;
+    if (!ok) {
+        g_failed++;
+        std::Println("FAIL {}", what);
+    }
+}
+
+// Where `a` and `b` first differ, or -1.
+static i64 FirstDiff(std::buffer::Buffer *a, std::buffer::Buffer *b)
+{
+    u64 n = a->size < b->size ? a->size : b->size;
+    for (u64 i = 0; i < n; i++) {
+        if (a->data[i] != b->data[i])
+            return (i64)i;
+    }
+    return a->size == b->size ? -1 : (i64)n;
+}
+
+// Reads `data` and writes it again: the bytes must be the same.
+static void RoundTrip(std::buffer::Buffer *data, string what)
+{
+    ir::Module m;
+    string err = ir::ReadSir(data->data, data->size, &m);
+    if (err != "") {
+        Check(false, std::Fmt("{}: {}", what, err));
+        return;
+    }
+    std::buffer::Buffer out;
+    if (!ir::WriteSir(&m, m.producer, &out)) {
+        Check(false, std::Fmt("{}: out of memory", what));
+        return;
+    }
+    i64 at = FirstDiff(data, &out);
+    if (at < 0) {
+        Check(true, what);
+        return;
+    }
+    u64 i = (u64)at;
+    Check(false, std::Fmt("{}: byte {} differs: {} in the file, {} written (sizes {} and {})", what, at,
+                          i < data->size ? (i64)data->data[i] : -1, i < out.size ? (i64)out.data[i] : -1,
+                          data->size, out.size));
+}
+
+// A small module with one of each kind of thing.
+static void Build(ir::Module *m)
+{
+    m->name = "t.c";
+    m->target = "x86_64-unknown-linux-gnu";
+    m->ptr_size = 8;
+    m->producer = "ir_test";
+    u32 i32t = m->int_type(32, true);
+    u32 p = m->pointer_type(i32t);
+    ir::Type ft;
+    ft.kind = ir::TypeKind::Function;
+    ft.elem = i32t;
+    ft.params.first = (u32)m->nums.size;
+    m->nums.add((i64)p);
+    ft.params.count = 1;
+    u32 sig = m->type(&ft);
+
+    ir::Global g;
+    g.name = "g";
+    g.ty = i32t;
+    g.init = ir::IntVal(-5);
+    g.linkage = ir::Linkage::Internal;
+    m->globals.add(g);
+
+    ir::Function f;
+    f.name = "f";
+    f.sig = sig;
+    ir::Param pa;
+    pa.name = "x";
+    pa.ty = p;
+    f.params.add(pa);
+    f.linkage = ir::Linkage::External;
+    f.ctor_kind = -1;
+    ir::Block b;
+    ir::Instr ld;
+    ld.op = ir::Op::Load;
+    ld.dest = 1;
+    ld.a = ir::Local(0);
+    ld.ty = i32t;
+    b.instrs.add(ld);
+    ir::Instr add;
+    add.op = ir::Op::BinOp;
+    add.sub = 0;
+    add.dest = 2;
+    add.a = ir::Local(1);
+    add.b = ir::IntVal(1);
+    add.ty = i32t;
+    b.instrs.add(add);
+    ir::Instr gfp;
+    gfp.op = ir::Op::GetFieldPtr;
+    gfp.flags = ir::HAS_STR;
+    gfp.dest = 3;
+    gfp.a = ir::Local(0);
+    gfp.str = m->intern("S");
+    gfp.ty = p;
+    b.instrs.add(gfp);
+    b.term.kind = ir::TermKind::Ret;
+    b.term.v = ir::Local(2);
+    f.blocks.add(b);
+    f.next_val = 4;
+    f.next_block = 1;
+    m->functions.add(f);
+    m->hidden_symbols.add("zeta");
+    m->hidden_symbols.add("alpha");
+    m->hidden_symbols.add("beta");
+}
+
+static void TestBuilt()
+{
+    ir::Module m;
+    Build(&m);
+    std::buffer::Buffer a;
+    Check(ir::WriteSir(&m, m.producer, &a), "write a built module");
+    ir::Module r;
+    string err = ir::ReadSir(a.data, a.size, &r);
+    Check(err == "", std::Fmt("read it back: {}", err));
+    Check(r.functions.size == 1 && r.functions[0].blocks[0].instrs.size == 3, "its function");
+    Check(r.functions[0].blocks[0].instrs[1].b.kind == ir::ValKind::Int
+          && r.functions[0].blocks[0].instrs[1].b.bits == 1, "its constant operand");
+    Check(r.strings[r.functions[0].blocks[0].instrs[2].str] == "S", "its struct name");
+    Check(r.globals[0].init.kind == ir::ValKind::Int && (i64)r.globals[0].init.bits == -5, "its global");
+    Check(r.hidden_symbols.size == 3 && r.hidden_symbols[0] == "alpha" && r.hidden_symbols[2] == "zeta",
+          "a set, sorted");
+    Check(r.types[r.functions[0].sig].kind == ir::TypeKind::Function, "its signature");
+    Check(r.int_type(32, true) == r.globals[0].ty, "types are interned");
+    RoundTrip(&a, "a built module");
+}
+
+static void Refuses(string hex, string want)
+{
+    std::buffer::Buffer b;
+    string digits = "0123456789abcdef";
+    for (usize i = 0; i + 1 < hex.size; i += 2) {
+        u8 hi = 0;
+        u8 lo = 0;
+        for (u8 d = 0; d < 16; d++) {
+            if (digits[d] == hex[i]) hi = d;
+            if (digits[d] == hex[i + 1]) lo = d;
+        }
+        b.push((u8)(hi << 4 | lo));
+    }
+    ir::Module m;
+    string err = ir::ReadSir(b.data, b.size, &m);
+    Check(err == want, std::Fmt("refuses {}: {} (want {})", hex, err, want));
+}
+
+// A module map with `extra` top-level items appended (n more pairs).
+static string ModuleMap(u64 n, string extra)
+{
+    // format "sir", version 1, target, ptr_size 8, strings [""], types [],
+    // name 0, globals [], functions [], externs []
+    cbor::Writer w;
+    w.tag(cbor::SelfDescribe);
+    w.map(10 + n);
+    w.text("format"); w.text("sir");
+    w.text("version"); w.uint(1);
+    w.text("target"); w.text("x86_64-unknown-linux-gnu");
+    w.text("ptr_size"); w.uint(8);
+    w.text("strings"); w.array(1); w.text("");
+    w.text("types"); w.array(0);
+    w.text("name"); w.uint(0);
+    w.text("globals"); w.array(0);
+    w.text("functions"); w.array(0);
+    w.text("externs"); w.array(0);
+    std::buffer::Buffer h;
+    string digits = "0123456789abcdef";
+    for (u64 i = 0; i < w.buf.size; i++) {
+        h.push((u8)digits[w.buf.data[i] >> 4]);
+        h.push((u8)digits[w.buf.data[i] & 15]);
+    }
+    return h.view().dup + extra;
+}
+
+static void TestRefusals()
+{
+    Refuses("a0", "not a .sir file: no self-describe tag");
+    Refuses("d9d9f780", "not a .sir file: no top-level map");
+    Refuses("d9d9f7a0", "missing key `format`");
+    Refuses(ModuleMap(0, ""), "");
+    // An unknown key is skipped; one in `requires` is refused.
+    Refuses(ModuleMap(1, "63666f6f01"), "");
+    Refuses(ModuleMap(1, "687265717569726573816366756e"), "the file requires `fun`, which this sic does not know");
+    Refuses(ModuleMap(1, "67676c6f62616c7380"), "key `globals` twice");
+    // Bytes after the map.
+    Refuses(ModuleMap(0, "") + "00", "data after the module at byte 119");
+}
+
+int main(int argc, char **argv)
+{
+    TestBuilt();
+    TestRefusals();
+    for (i32 i = 1; i < argc; i++) {
+        string name = string.create((u8 *)argv[i], strlen(argv[i]));
+        std::buffer::Buffer data;
+        auto st = std::file::Open(name, std::file::OpenMode::Read);
+        bool read = false;
+        match (st) {
+            std::file::Status::Opened(f): {
+                read = std::file::ReadAll(f, &data) != std::file::Status::ReadError;
+                std::file::Close(f);
+            }
+            _: {}
+        }
+        if (!read) {
+            Check(false, std::Fmt("{}: can't read it", name));
+            continue;
+        }
+        RoundTrip(&data, name);
+    }
+    std::Println("Passed {}/{}", g_run - g_failed, g_run);
+    return g_failed == 0 ? 0 : 1;
+}
