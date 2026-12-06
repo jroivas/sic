@@ -1,0 +1,5 @@
+// A function defined twice in one unit is an error, as GCC's "redefinition
+// of": the later definition silently replaced the first.
+int h() { return 1; }
+int h() { return 2; }
+int main() { return h(); }
