@@ -828,6 +828,10 @@ pub struct TranslationUnit {
     /// (variable, register). At file scope one is a global register variable —
     /// the register itself, with no storage (Linux's `current_stack_pointer`).
     pub reg_vars: Vec<(String, String)>,
+    /// sic `private` functions and globals (sic.md §"Imports"): like `static`,
+    /// not exported, but visible to the other files of a folder module, where a
+    /// `static` is its file's only.
+    pub private_syms: Vec<String>,
 }
 
 // ─── Reachability helpers (jump targets inside statements) ────────────────────

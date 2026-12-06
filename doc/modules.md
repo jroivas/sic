@@ -40,8 +40,18 @@ sic --emit-module math
 | `module_math.def`  | Windows export list |
 
 A multi-file module just puts several `.sic` files with the same `module math;`
-in the folder; they're compiled together, so they can call one another's
-functions.
+in the folder; they're compiled together. A file sees what the others declare:
+their functions, globals, types (structs, unions, enums, bitfields, typedefs),
+generic functions and macros, wherever they are. Two exceptions, as in C and
+for the same reason:
+
+- a `static` function or global is its file's own: another file can't name it,
+  and may have a `static` of the same name;
+- a name defined twice (two functions `f`, two initialized globals `g`) is an
+  error, "redefinition of".
+
+What the files share but the module doesn't export is `private`:
+`private int helper(int x)`, `private int g_count;`, like `private struct`.
 
 ## Build settings: `module.conf`
 

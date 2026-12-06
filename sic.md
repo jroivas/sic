@@ -1376,9 +1376,19 @@ Example of module:
     }
 
 
-Everything is exported by default, unless defined as `static`. A new keyword,
-`private`, marks a struct as private to the module, so it is not exported.
-For functions `static` should be used.
+Everything is exported by default, unless defined as `static` or `private`:
+
+- `static` on a function or global keeps it in its file, as in C.
+- `private` on a function, global, struct, union, enum or bitfield keeps it in
+  the module: every file of the module sees it, nothing outside does.
+
+In a one-file module the two are the same. In a folder module (several files
+declaring the same `module`), a helper the files share is `private`, and each
+file may have its own `static` of the same name. A file sees every type,
+macro and function the module's other files declare, wherever they are; a
+name defined twice in the module (other than as `static`, in two files) is an
+error.
+
 The difference from C headers is that the implementation is not exported,
 only the definitions of the module's non-static symbols.
 

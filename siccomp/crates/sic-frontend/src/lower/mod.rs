@@ -16,6 +16,7 @@ use crate::{Result, CompileError};
 use sic_ir::*;
 
 pub use types::{lower_type, lower_param_type};
+pub use ns_resolve::localize_statics;
 
 /// State shared across the lowering of one module.
 /// Arrays of managed elements up to this length are retained/released with

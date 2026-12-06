@@ -53,6 +53,7 @@ compile_error!("sic needs a back end: the feature `cranelift` or `llvm`");
 use sic_frontend::{preprocess_ex, Lang, Lexer, Parser, Lowerer};
 use sic_frontend::ast::TranslationUnit;
 use sic_frontend::lexer::Token;
+use sic_frontend::parser::ModuleScope;
 use sic_ir::{Backend, BackendOptions, OptLevel, display::print_module};
 use sic_opt::PassConfig;
 
@@ -64,9 +65,10 @@ pub struct Stages {
     /// Preprocessed text to tokens, and the text as characters (token offsets
     /// index them). The flag turns on C23's keywords.
     pub lex: fn(&str, Lang, bool) -> sic_frontend::Result<(Vec<Token>, Vec<char>)>,
-    /// Tokens to a translation unit: the tokens, the source path, the language
-    /// and the characters `lex` gave.
-    pub parse: fn(Vec<Token>, &str, Lang, &[char]) -> sic_frontend::Result<TranslationUnit>,
+    /// Tokens to a translation unit: the tokens, the source path, the language,
+    /// the characters `lex` gave, and what the other files of a folder module
+    /// declare (empty for a single source).
+    pub parse: fn(Vec<Token>, &str, Lang, &[char], &ModuleScope) -> sic_frontend::Result<TranslationUnit>,
     pub ast_passes: fn(&mut TranslationUnit, &PassConfig),
     /// A lowerer set up from the command line, run on the unit.
     pub lower: fn(Lowerer, &TranslationUnit) -> sic_frontend::Result<sic_ir::Module>,
@@ -120,8 +122,9 @@ fn rust_lex(text: &str, lang: Lang, c23: bool) -> sic_frontend::Result<(Vec<Toke
     Ok((tokens, lexer.into_source_chars()))
 }
 
-fn rust_parse(tokens: Vec<Token>, path: &str, lang: Lang, chars: &[char]) -> sic_frontend::Result<TranslationUnit> {
+fn rust_parse(tokens: Vec<Token>, path: &str, lang: Lang, chars: &[char], scope: &ModuleScope) -> sic_frontend::Result<TranslationUnit> {
     let mut parser = Parser::new_lang(tokens, path.to_string(), lang);
+    parser.set_module_scope(scope);
     // The source, so the parser can recover the exact text of generic function
     // templates (sic.md §"Generics"), exported to the module manifest.
     parser.set_source_chars(chars);
@@ -1397,7 +1400,19 @@ fn parse_source(
     args: &Args,
 ) -> Result<(sic_frontend::ast::TranslationUnit, sic_frontend::Lang), Box<dyn std::error::Error>> {
     let (tokens, chars, lang) = lex_source(path, args)?;
-    let mut tu = (stages().parse)(tokens, path, lang, &chars).map_err(|e| format!("{}", e))?;
+    parse_tokens(tokens, chars, lang, path, args, &ModuleScope::default())
+}
+
+/// [`parse_source`] after lexing, with what a folder module's other files declare.
+fn parse_tokens(
+    tokens: Vec<Token>,
+    chars: Vec<char>,
+    lang: sic_frontend::Lang,
+    path: &str,
+    args: &Args,
+    scope: &ModuleScope,
+) -> Result<(sic_frontend::ast::TranslationUnit, sic_frontend::Lang), Box<dyn std::error::Error>> {
+    let mut tu = (stages().parse)(tokens, path, lang, &chars, scope).map_err(|e| format!("{}", e))?;
     drop(chars);
 
     if args.ast {
@@ -1801,17 +1816,39 @@ fn emit_folder_module(dir: &str, args: &Args) -> Result<(), Box<dyn std::error::
     entries.sort();
 
     let mut module_name: Option<String> = None;
-    let mut combined = sic_frontend::ast::TranslationUnit { hidden: Vec::new(), visible: Vec::new(), decls: Vec::new(), source_file: dir.to_string(), expr_types: Vec::new(), strict_files: Vec::new(), always_inline: Vec::new(), noinline: Vec::new(), weak_fns: Vec::new(), file_asm: Vec::new(), used_fns: Vec::new(), fn_sections: Vec::new(), no_stack_protector: Vec::new(), patchable_entry: Vec::new(), fn_targets: Vec::new(), noreturn: Vec::new(), ms_abi_fns: Vec::new(), reg_vars: Vec::new() };
+    let mut combined = sic_frontend::ast::TranslationUnit { hidden: Vec::new(), visible: Vec::new(), decls: Vec::new(), source_file: dir.to_string(), expr_types: Vec::new(), strict_files: Vec::new(), always_inline: Vec::new(), noinline: Vec::new(), weak_fns: Vec::new(), file_asm: Vec::new(), used_fns: Vec::new(), fn_sections: Vec::new(), no_stack_protector: Vec::new(), patchable_entry: Vec::new(), fn_targets: Vec::new(), noreturn: Vec::new(), ms_abi_fns: Vec::new(), reg_vars: Vec::new(), private_syms: Vec::new() };
     let mut used_files: Vec<String> = Vec::new();
+    // Every file is lexed first: what one declares (types, generic functions,
+    // macros) the others' parsers must know.
+    let mut lexed = Vec::new();
     for path in &entries {
         let ps = path.to_string_lossy().into_owned();
-        let (tu, _lang) = parse_source(&ps, args)?;
+        let (tokens, chars, lang) = lex_source(&ps, args)?;
+        lexed.push((ps, tokens, chars, lang));
+    }
+    let scope = ModuleScope::of(&lexed.iter()
+        .map(|(ps, t, c, _)| (t.as_slice(), c.as_slice(), ps.as_str())).collect::<Vec<_>>())
+        .map_err(|e| format!("{}", e))?;
+    let mut parsed = Vec::new();
+    for (ps, tokens, chars, lang) in lexed {
+        let (tu, _lang) = parse_tokens(tokens, chars, lang, &ps, args, &scope)?;
         // Find this file's module declaration, if any.
         let this = tu.decls.iter().find_map(|d| match d {
             sic_frontend::ast::Decl::Module(n, _) => Some(n.clone()),
             _ => None,
         });
         let Some(name) = this else { continue };
+        parsed.push((ps, name, tu));
+    }
+    // With more than one file, each file's statics are its own (as in C).
+    if parsed.len() > 1 {
+        for (ps, _, tu) in parsed.iter_mut() {
+            let stem = std::path::Path::new(ps.as_str()).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let tag: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+            sic_frontend::lower::localize_statics(tu, &tag);
+        }
+    }
+    for (ps, name, tu) in parsed {
         match &module_name {
             None => module_name = Some(name.clone()),
             Some(existing) if *existing != name => {
@@ -1840,6 +1877,7 @@ fn emit_folder_module(dir: &str, args: &Args) -> Result<(), Box<dyn std::error::
         combined.fn_targets.extend(tu.fn_targets);
         combined.noreturn.extend(tu.noreturn);
         combined.ms_abi_fns.extend(tu.ms_abi_fns);
+        combined.private_syms.extend(tu.private_syms);
         used_files.push(ps);
     }
 

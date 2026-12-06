@@ -23,12 +23,14 @@ pub(crate) struct NsRenamer<'a> {
     resolve_type: &'a dyn Fn(&str) -> Option<String>,
     /// Names declared in the enclosing function scopes (innermost last).
     scopes: Vec<HashSet<String>>,
+    /// A qualified member `path::name` → its new name (`localize_statics`).
+    resolve_path: Option<&'a dyn Fn(&str, &str) -> Option<String>>,
 }
 
 impl<'a> NsRenamer<'a> {
     pub(crate) fn new(resolve: &'a dyn Fn(&str) -> Option<String>,
                       resolve_type: &'a dyn Fn(&str) -> Option<String>) -> Self {
-        NsRenamer { resolve, resolve_type, scopes: Vec::new() }
+        NsRenamer { resolve, resolve_type, scopes: Vec::new(), resolve_path: None }
     }
 
     /// A bare (unqualified) type or enum name naming a namespace enum.
@@ -333,7 +335,109 @@ impl<'a> NsRenamer<'a> {
             | ExprKind::DecimalLit(_) | ExprKind::FloatLit(_) | ExprKind::StringLit(_) | ExprKind::WideStringLit(..)
             | ExprKind::CharLit(_) | ExprKind::Nullptr | ExprKind::LabelAddr(_) => {}
             // `Status::Joined` inside the namespace that defines `Status`.
-            ExprKind::EnumVariant { enum_name, .. } => self.rename_type(enum_name),
+            ExprKind::EnumVariant { enum_name, variant } => {
+                if let Some(f) = self.resolve_path {
+                    if let Some(v) = f(enum_name, variant) { *variant = v; }
+                }
+                self.rename_type(enum_name)
+            }
+        }
+    }
+}
+
+/// A folder module's file (sic.md §"Imports"): its `static` functions and
+/// globals are its own, as in C. Each is renamed `name$tag`, with the
+/// references to it in this file, before the files are lowered together, so
+/// two files may each have a `static h` and a sibling cannot reach one. So are
+/// a namespace's statics, with the bare references inside the namespace and
+/// the qualified ones (`n::h`) in the file. A `private` symbol keeps its name:
+/// it is shared by the module's files. A generic function keeps its name too
+/// (its instances are named after it).
+pub fn localize_statics(tu: &mut TranslationUnit, tag: &str) {
+    let private: HashSet<String> = tu.private_syms.iter().cloned().collect();
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    localize_in(&mut tu.decls, "", tag, &private, &mut renamed);
+    if renamed.is_empty() { return; }
+    // Qualified references, anywhere in the file.
+    let qualified: HashSet<(String, String)> = renamed.iter().filter(|(p, _)| !p.is_empty()).cloned().collect();
+    if !qualified.is_empty() {
+        let none = |_: &str| None;
+        let path = |p: &str, n: &str| qualified.contains(&(p.to_string(), n.to_string())).then(|| format!("{}${}", n, tag));
+        let mut r = NsRenamer::new(&none, &none);
+        r.resolve_path = Some(&path);
+        for d in tu.decls.iter_mut() { r.file_decl(d); }
+    }
+    // The attribute lists name file-level functions.
+    let top: HashSet<&str> = renamed.iter().filter(|(p, _)| p.is_empty()).map(|(_, n)| n.as_str()).collect();
+    let local = |n: &mut String| if top.contains(n.as_str()) { *n = format!("{}${}", n, tag); };
+    for v in [&mut tu.always_inline, &mut tu.noinline, &mut tu.weak_fns, &mut tu.used_fns,
+              &mut tu.no_stack_protector, &mut tu.noreturn, &mut tu.ms_abi_fns, &mut tu.hidden, &mut tu.visible] {
+        for n in v.iter_mut() { local(n); }
+    }
+    for (n, _) in tu.fn_sections.iter_mut() { local(n); }
+    for (n, _, _) in tu.patchable_entry.iter_mut() { local(n); }
+    for (n, _) in tu.fn_targets.iter_mut() { local(n); }
+}
+
+/// The statics of the scope `decls` (the file when `path` is empty, else the
+/// namespace `path`) and of the namespaces in it, renamed with their bare
+/// references in it; each one renamed is added to `renamed` as (path, name).
+fn localize_in(decls: &mut [Decl], path: &str, tag: &str, private: &HashSet<String>, renamed: &mut Vec<(String, String)>) {
+    use sic_ir::fast_hash::HashMap;
+    for d in decls.iter_mut() {
+        if let Decl::Namespace { name, decls: inner, .. } = d {
+            let p = if path.is_empty() { name.clone() } else { format!("{}::{}", path, name) };
+            localize_in(inner, &p, tag, private, renamed);
+        }
+    }
+    let mut map: HashMap<String, String> = HashMap::default();
+    for d in decls.iter_mut() {
+        match d {
+            Decl::Func { name, storage: Some(StorageClass::Static), type_params, .. }
+                if type_params.is_empty() && !private.contains(name.as_str()) =>
+            {
+                let n = format!("{}${}", name, tag);
+                map.insert(std::mem::replace(name, n.clone()), n);
+            }
+            Decl::Var { base_ty, declarators, .. } if base_ty.storage == Some(StorageClass::Static) => {
+                for de in declarators.iter_mut().filter(|de| !private.contains(de.name.as_str())) {
+                    let n = format!("{}${}", de.name, tag);
+                    map.insert(std::mem::replace(&mut de.name, n.clone()), n);
+                }
+            }
+            _ => {}
+        }
+    }
+    if map.is_empty() { return; }
+    // A later prototype or definition of the same static.
+    for d in decls.iter_mut() {
+        if let Decl::Func { name, .. } = d { if let Some(n) = map.get(name.as_str()) { *name = n.clone(); } }
+    }
+    let resolve = |n: &str| map.get(n).cloned();
+    let none = |_: &str| None;
+    let mut r = NsRenamer::new(&resolve, &none);
+    for d in decls.iter_mut() { r.file_decl(d); }
+    renamed.extend(map.keys().map(|n| (path.to_string(), n.clone())));
+}
+
+impl NsRenamer<'_> {
+    /// A file-scope declaration; inside a namespace, its members' names
+    /// shadow the file's.
+    fn file_decl(&mut self, d: &mut Decl) {
+        if let Decl::Namespace { decls, .. } = d {
+            let mut names = HashSet::default();
+            for m in decls.iter() {
+                match m {
+                    Decl::Func { name, .. } => { names.insert(name.clone()); }
+                    Decl::Var { declarators, .. } => names.extend(declarators.iter().map(|de| de.name.clone())),
+                    _ => {}
+                }
+            }
+            self.scopes.push(names);
+            for m in decls.iter_mut() { self.file_decl(m); }
+            self.scopes.pop();
+        } else {
+            self.top_decl(d);
         }
     }
 }

@@ -1,0 +1,12 @@
+// `private` on a function or global: like `static`, not exported from a
+// module, but shared by the module's files (sic.md §"Imports"). In one file it
+// is `static`. A variable may still be named `private`. Returns 42.
+private int helper(int x) { return x * 2; }
+private int g_base = 30;
+private const int LIMIT = 3;
+
+int main()
+{
+    int private = 3;
+    return g_base + helper(private) + LIMIT * 2 - 0;   // 30 + 6 + 6
+}
