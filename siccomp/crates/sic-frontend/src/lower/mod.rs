@@ -561,6 +561,7 @@ impl Lowerer {
             Some(t)
         } else { None };
         let tu: &TranslationUnit = owned_tu.as_ref().unwrap_or(tu);
+        check_redefinitions(tu, self.sic)?;
 
         // Decide which `inline` functions are reachable (and thus emitted).
         self.emit_inline = compute_emitted_inlines(tu);
@@ -6642,4 +6643,40 @@ enum AnyOp { Retain, Release, FromWord, Clone }
 /// implicit `int`): its result type is inferred from its body, not `int`.
 pub(crate) fn auto_result(sic: bool, storage: &Option<StorageClass>, ret_ty: &QualType) -> bool {
     sic && matches!(storage, Some(StorageClass::Auto)) && matches!(ret_ty.ty, AstType::Int { signed: true })
+}
+
+/// A function defined twice, or a global initialized twice, in one unit is an
+/// error, as GCC's "redefinition of". The later one silently won (a function)
+/// or lost (a global). A C `inline` definition may be repeated (GNU `extern
+/// inline` then the real one); a generic function's instances are named apart,
+/// and weak definitions merge.
+fn check_redefinitions(tu: &TranslationUnit, sic: bool) -> Result<()> {
+    // Weak definitions merge: sic's runtimes are prepended to each file of a
+    // folder module that uses them, as weak functions.
+    let weak: HashSet<&str> = tu.weak_fns.iter().map(|s| s.as_str()).collect();
+    let mut defs: Vec<(&str, &crate::lexer::Span)> = Vec::new();
+    for d in &tu.decls {
+        match d {
+            Decl::Func { name, body: Some(_), type_params, inline, span, .. }
+                if type_params.is_empty() && (sic || !*inline) && !weak.contains(name.as_str()) => defs.push((name, span)),
+            Decl::Var { base_ty, declarators, span, weak: false, .. } if base_ty.storage != Some(StorageClass::Extern)
+                && base_ty.storage != Some(StorageClass::Typedef) =>
+            {
+                for de in declarators.iter().filter(|de| de.init.is_some()) { defs.push((&de.name, span)); }
+            }
+            _ => {}
+        }
+    }
+    let mut seen: HashMap<&str, &crate::lexer::Span> = HashMap::default();
+    for (name, span) in defs {
+        if let Some(first) = seen.get(name) {
+            // A file's own static (`h$file`, see `localize_statics`) by its name.
+            let shown = name.split('$').next().unwrap_or(name);
+            let at = match &first.file { Some(f) => format!("{}:{}", f, first.line), None => format!("line {}", first.line) };
+            return Err(CompileError::at(format!("redefinition of '{}' (first defined at {})", shown, at),
+                span.file.clone(), span.line, span.col));
+        }
+        seen.insert(name, span);
+    }
+    Ok(())
 }
