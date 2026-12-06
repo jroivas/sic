@@ -566,9 +566,7 @@ impl<'m> FuncCtx<'m> {
             if matches!(ty, Type::Struct(_) | Type::Union(_))
                 && super::resolve_field_access(&ty, name, self.ptr_size(), &self.lowerer.struct_types).is_none()
             {
-                return Err(CompileError::at(
-                    format!("no field '{}'", name),
-                    base.span.file.clone(), base.span.line, base.span.col));
+                return Err(self.no_member_error(&ty, name, &base.span));
             }
         }
         // `&s.f`: the member of a struct place; the place itself is an access
