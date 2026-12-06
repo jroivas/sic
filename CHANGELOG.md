@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.3 (unreleased)
+
+### Fixes
+
+- SIC: `.dup` of a call's result (`f().dup`, `r.text().dup`) ran the call
+  twice.
+
 ## 0.3.2 (2026-12-05)
 
 Lists without boxes, strings that own what they keep, and the IR as a file:
