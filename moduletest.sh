@@ -165,6 +165,87 @@ EOF
     fi
 fi
 
+# 6a. The files of a folder module are parsed one by one but share what the
+#     parser must know: a sibling's types (struct, enum, typedef), generic
+#     functions and macros. A `static` is its file's own, as in C (two files
+#     may each have one; a sibling cannot call it); `private` is shared by the
+#     module's files but not exported. Each was a parse error, or (two statics
+#     of one name) silently one function for both files.
+mkdir -p fmod
+cat > fmod/a.sic <<'EOF'
+module fmod;
+struct Pair { int a; int b; };
+enum Color { Red, Green, Blue };
+typedef int (*binop)(int, int);
+macro_rules twice {
+    ($x:expr) => ( $x * 2 );
+}
+T Same<T>(T x) { return x; }
+static int helper() { return 1; }
+static int count = 10;
+private int Shared(int x) { return x * 100; }
+private int g_shared = 5;
+int A() { count++; return helper() + count; }        // 1 + 11
+int Add(int x, int y) { return x + y; }
+EOF
+cat > fmod/b.sic <<'EOF'
+module fmod;
+static int helper() { return 2; }
+static int count = 20;
+int B() { count++; return helper() + count; }        // 2 + 21
+int C()
+{
+    Pair p;
+    p.a = 3;
+    p.b = 4;
+    Color c = Color::Blue;
+    binop f = Add;
+    return f(p.a, p.b) + (int)c + twice(1) + Same<int>(0) + Shared(1) + g_shared;   // 7 + 2 + 2 + 0 + 100 + 5
+}
+EOF
+if "$SIC" --emit-module fmod 2>err; then
+    ok "folder-module-shared-types"
+    cat > usefmod.sic <<'EOF'
+import fmod;
+int main() { return fmod::A() + fmod::B() + fmod::C(); }   /* 12 + 23 + 116 = 151 */
+EOF
+    if "$SIC" usefmod.sic -Ifmod -o usefmod 2>err; then
+        ./usefmod; got=$?
+        [ "$got" -eq 151 ] && ok "folder-module-file-statics" || bad "folder-module-file-statics" "expected 151, got $got"
+    else
+        bad "folder-module-file-statics" "compile/link failed: $(cat err)"
+    fi
+    printf 'import fmod;\nint main() { return fmod::Shared(1); }\n' > privfmod.sic
+    "$SIC" privfmod.sic -Ifmod -o privfmod 2>err && bad "folder-module-private" "a private function was exported" \
+        || { grep -q "no exported symbol 'Shared'" err && ok "folder-module-private" || bad "folder-module-private" "wrong error: $(cat err)"; }
+else
+    bad "folder-module-shared-types" "emit failed: $(cat err)"
+fi
+mkdir -p fmodbad
+printf 'module fmodbad;\nstatic int hidden() { return 1; }\n' > fmodbad/a.sic
+printf 'module fmodbad;\nint B() { return hidden(); }\n' > fmodbad/b.sic
+"$SIC" --emit-module fmodbad 2>err && bad "folder-module-static-is-file-local" "a sibling's static was called" \
+    || { grep -q "unknown function 'hidden'" err && ok "folder-module-static-is-file-local" || bad "folder-module-static-is-file-local" "wrong error: $(cat err)"; }
+mkdir -p fmoddup
+printf 'module fmoddup;\nint F() { return 1; }\n' > fmoddup/a.sic
+printf 'module fmoddup;\nint F() { return 2; }\n' > fmoddup/b.sic
+"$SIC" --emit-module fmoddup 2>err && bad "folder-module-redefinition" "compiled" \
+    || { grep -q "redefinition of 'F'" err && ok "folder-module-redefinition" || bad "folder-module-redefinition" "wrong error: $(cat err)"; }
+
+# A namespace's statics are their file's too, by a bare name inside the
+# namespace or a qualified one.
+mkdir -p fmodns
+printf 'module fmodns;\nnamespace n { static int h() { return 1; } int A() { return h(); } }\nstatic int h() { return 50; }\nint A2() { return n::h() + h(); }\n' > fmodns/a.sic
+printf 'module fmodns;\nnamespace n { static int h() { return 2; } static int k = 7; int B() { return h() + k; } }\nint B2() { return n::h(); }\n' > fmodns/b.sic
+printf 'import fmodns;\nint main() { return fmodns::n::A() * 1000 + fmodns::n::B() * 100 + fmodns::A2() - fmodns::B2(); }\n' > usefmodns.sic
+if "$SIC" --emit-module fmodns 2>err && "$SIC" usefmodns.sic -Ifmodns -o usefmodns 2>err; then
+    ./usefmodns; got=$?
+    # 1000 + 900 + 51 - 2 = 1949, as an exit status 1949 % 256 = 157
+    [ "$got" -eq 157 ] && ok "folder-module-namespace-statics" || bad "folder-module-namespace-statics" "expected 157, got $got"
+else
+    bad "folder-module-namespace-statics" "$(cat err)"
+fi
+
 # 6b. A module's shared object with sic's weak runtime functions (here the
 #     stringbuilder's), with every back end: its code is -fPIC code, so a
 #     definition that may be preempted is not reached directly (LLVM made it
