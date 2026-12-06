@@ -25,6 +25,18 @@ the parts written so far in SIC (`SIC_PARTS`, `sic -print-parts`).
 
 - SIC: `.dup` of a call's result (`f().dup`, `r.text().dup`) ran the call
   twice.
+- SIC folder modules: a file couldn't use the types, typedefs or macros of
+  another file of the module (a parse error), and two files' `static`
+  functions or globals of one name became one, silently. Now a file sees all
+  the module declares, and a `static` is its file's own, as in C.
+- A function defined twice, or a global initialized twice, in one unit (C or
+  SIC) is an error, "redefinition of", as with GCC. The later function, or
+  the first initializer, was silently used.
+
+### SIC
+
+- `private` on a function or global: not exported, like `static`, but shared
+  by the files of a folder module, as `private struct` already was.
 
 ## 0.3.2 (2026-12-05)
 
