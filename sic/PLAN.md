@@ -310,9 +310,10 @@ when it blocks a part. Some will show up soon:
   needs generic containers of refcounted structs.
 - `--emit-crate` support for a struct with list fields still has to be checked
   (step 6).
-- A folder module's files don't see each other's struct types (a field of a
-  type from a sibling file is a parse error), only functions. Module `ir` is
-  one file for now.
+- Done (0.3.3): a folder module's files see each other's types, typedefs
+  and macros; a `static` is its file's own (as in C), `private` is shared by
+  the module's files but not exported. Module `ir` is `ir.sic` (the types) and
+  `sir.sic` (the reader and writer).
 - Imported enum variants shadow functions of the same name (`cbor::Major::Map`
   hid a test's `Map()`); harmless, but surprising.
 

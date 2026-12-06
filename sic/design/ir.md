@@ -211,8 +211,8 @@ struct Module {
 
 ## As implemented (2026-12-06)
 
-`sic/ir/ir.sic`, one file: a folder module's files don't share struct types
-yet (PLAN.md, language gaps). Where it differs from the sketches above:
+`sic/ir/ir.sic` (the types) and `sic/ir/sir.sic` (`ReadSir`, `WriteSir`). Where
+it differs from the sketches above:
 
 - **Optional integers** are `OptInt {has, v}`; a struct's and union's
   per-field lists and a function type's parameters are `Range`s in
