@@ -558,6 +558,19 @@ impl<'m> FuncCtx<'m> {
         if self.field_auto_derefs(base) {
             return self.lower_lvalue_arrow(base, name);
         }
+        // Not a member of the base's struct (`f().dup`, a computed accessor):
+        // fail before lowering the base, which the caller's fallback lowers
+        // again; a call in it would run twice.
+        if let Ok(ty) = self.infer_expr_type(base) {
+            let ty = super::super::types::resolve_aggregate(&ty, &self.lowerer.struct_types);
+            if matches!(ty, Type::Struct(_) | Type::Union(_))
+                && super::resolve_field_access(&ty, name, self.ptr_size(), &self.lowerer.struct_types).is_none()
+            {
+                return Err(CompileError::at(
+                    format!("no field '{}'", name),
+                    base.span.file.clone(), base.span.line, base.span.col));
+            }
+        }
         // `&s.f`: the member of a struct place; the place itself is an access
         // only through a pointer, which `s` is not.
         self.addr_only = false;

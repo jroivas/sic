@@ -1,0 +1,22 @@
+// `.dup` of a call's result runs the call once. A member access tried the
+// expression as a field of the result first, which lowered the call, then
+// lowered it again as an rvalue: `r.text().dup` read two items. Returns 42.
+static int g_calls = 0;
+static string next_word() { g_calls++; return "abc"; }
+struct counter {
+    int n;
+    string get(counter *self) { self->n++; return "xyz"; }
+};
+static int take(string s) { return (int)s.size; }
+
+int main()
+{
+    string a = next_word().dup;          // a local's initializer
+    int len = take(next_word().dup);     // an argument
+    counter c;
+    string b = c.get().dup;              // a method's result
+    len += take(c.get().dup);
+    if (g_calls != 2 || c.n != 2 || len != 6 || a != "abc" || b != "xyz")
+        return 1;
+    return 42;
+}
