@@ -164,6 +164,10 @@ fn every_variant_round_trips() {
     let back = read(&bytes, &target()).expect("reads back");
     assert_eq!(debug_text(&back), debug_text(&m), "the module read back differs");
     assert_eq!(write(&back, &target(), "test"), bytes, "writing it again gives other bytes");
+    // The file the SIC reader and writer are tested with (sic/tests/ir).
+    if let Ok(path) = std::env::var("SIC_SIR_EVERY_VARIANT") {
+        std::fs::write(&path, &bytes).expect("writes the file");
+    }
 }
 
 #[test]
