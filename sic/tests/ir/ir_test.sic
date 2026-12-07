@@ -206,10 +206,102 @@ static void TestRefusals()
     Refuses(Map(0, "") + "00", "data after the module at byte 119");
 }
 
+// A struct (or union) of the types in `tys`, space-separated: i8, i32, i64,
+// f32, f64, f80, ptr.
+static u32 Agg(ir::Module *m, ir::TypeKind kind, string tys)
+{
+    ir::Type t;
+    t.kind = kind;
+    t.fields.first = (u32)m->fields.size;
+    usize at = 0;
+    while (at < tys.size) {
+        usize end = at;
+        while (end < tys.size && tys[end] != ' ') end++;
+        string name = tys[at:end];
+        at = end + 1;
+        ir::Type f;
+        if (name == "i8" || name == "i32" || name == "i64") {
+            f.kind = ir::TypeKind::Int;
+            f.bits = name == "i8" ? 8 : name == "i32" ? 32 : 64;
+            f.is_signed = true;
+        } else if (name == "f32") {
+            f.kind = ir::TypeKind::Float32;
+        } else if (name == "f64") {
+            f.kind = ir::TypeKind::Float64;
+        } else if (name == "f80") {
+            f.kind = ir::TypeKind::Float80;
+        } else {
+            f.kind = ir::TypeKind::Pointer;
+            ir::Type v;
+            f.elem = m->type(&v);
+        }
+        ir::Field fd;
+        fd.ty = m->type(&f);
+        m->fields.add(fd);
+        t.fields.count++;
+    }
+    return m->type(&t);
+}
+
+// How `ty` is passed, as irtrip's facts write it.
+static string PassText(ir::ParamPass p)
+{
+    if (p.kind == ir::PassKind::Scalar) return "S";
+    if (p.kind == ir::PassKind::X87) return "X";
+    if (p.kind == ir::PassKind::ByValStack) return std::Fmt("V{}/{}", p.size, p.align);
+    if (p.kind == ir::PassKind::ByRef) return std::Fmt("R{}/{}", p.size, p.align);
+    string s = "D";
+    for (u32 i = 0; i < p.n; i++)
+        s = s + std::Fmt("{}{}", p.chunks[i].cls == ir::RegClass::Int ? "i" : "s", p.chunks[i].bytes);
+    return s;
+}
+
+static void Abi(ir::TypeKind kind, string tys, u8 cc, string want)
+{
+    ir::Module m;
+    m.ptr_size = 8;
+    string got = PassText(ir::ClassifyParam(&m, Agg(&m, kind, tys), cc));
+    Check(got == want, std::Fmt("abi {} {{{}}}: {}, not {}", cc == ir::CC_SYSV ? "sysv" : "win64", tys, got, want));
+}
+
+// abi.rs's unit tests, and a layout or two.
+static void TestAbi()
+{
+    ir::TypeKind S = ir::TypeKind::Struct;
+    Abi(S, "i32 i32", ir::CC_SYSV, "Di8");
+    Abi(ir::TypeKind::Union, "ptr i64", ir::CC_SYSV, "Di8");
+    Abi(S, "f64 f64", ir::CC_SYSV, "Ds8s8");
+    Abi(S, "i64 f64", ir::CC_SYSV, "Di8s8");
+    Abi(S, "i32 f32", ir::CC_SYSV, "Di8");
+    Abi(S, "i32 i32 i32", ir::CC_SYSV, "Di8i4");
+    Abi(S, "i64 i64 i64", ir::CC_SYSV, "V24/8");
+    Abi(S, "f80", ir::CC_SYSV, "V16/16");
+    Abi(S, "i8 i8 i8", ir::CC_SYSV, "Di3");
+    Abi(S, "f32 f32", ir::CC_WIN64, "Di8");
+    Abi(S, "i8 i8 i8", ir::CC_WIN64, "R3/1");
+    Abi(S, "i32 i32 i32", ir::CC_WIN64, "R12/4");
+    Abi(S, "i64 i64", ir::CC_WIN64, "R16/8");
+
+    ir::Module m;
+    m.ptr_size = 8;
+    u32 t = Agg(&m, S, "i8 i64 i32");
+    Check(ir::SizeOf(&m, t) == 24 && ir::AlignOf(&m, t) == 8 && ir::FieldOffset(&m, t, 1) == 8
+          && ir::FieldOffset(&m, t, 2) == 16, "layout {i8 i64 i32}");
+    Check(!ir::RetInMemoryCc(&m, Agg(&m, S, "i32"), ir::CC_WIN64), "win64 {i32} returns in rax");
+    Check(ir::RetInMemoryCc(&m, Agg(&m, S, "i64 i64"), ir::CC_WIN64), "win64 {i64 i64} returns in memory");
+    Check(!ir::RetInMemory(&m, Agg(&m, S, "i64 i64")), "sysv {i64 i64} returns in registers");
+    ir::Module m4;
+    m4.ptr_size = 4;
+    u32 t4 = Agg(&m4, S, "i8 f64 i64");
+    Check(ir::SizeOf(&m4, t4) == 20 && ir::AlignOf(&m4, t4) == 4 && ir::FieldOffset(&m4, t4, 2) == 12,
+          "i386 layout {i8 f64 i64}");
+}
+
 int main(int argc, char **argv)
 {
     TestBuilt();
     TestRefusals();
+    TestAbi();
     for (i32 i = 1; i < argc; i++) {
         string name = string.create((u8 *)argv[i], strlen(argv[i]));
         std::buffer::Buffer data;

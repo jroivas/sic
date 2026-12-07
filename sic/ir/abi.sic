@@ -1,0 +1,306 @@
+// How x86-64 passes and returns aggregates: System V, and Microsoft x64
+// (`ms_abi`). The rules of Rust's sic-ir (abi.rs), which the front end (does
+// a result need the hidden pointer?) and the back ends (signatures, and how
+// the pieces travel) share. Only structs and unions are classified; a scalar
+// keeps its natural mapping, and an array (a vector) stays on the pointer
+// path. With 4-byte pointers (i386), every aggregate is on the stack.
+module ir;
+
+import std;
+
+// A Function type's cc.
+const u8 CC_SYSV = 0;
+const u8 CC_WIN64 = 1;
+
+enum RegClass { Int, Sse };
+
+// One eightbyte of an aggregate in a register: its class, its offset in the
+// aggregate (0 or 8), and how many of its bytes are the aggregate's (1 to 8).
+struct Chunk { RegClass cls; u32 offset; u32 bytes; };
+
+// How a struct or union travels: in registers, one per eightbyte
+// (`chunks[0..n]`, n is 1 or 2), or in memory (`memory`, `size` bytes: on the
+// stack as an argument, through the hidden pointer as a result).
+struct AggClass {
+    bool memory;
+    u32 size;
+    u32 n;
+    Chunk chunks[2];
+};
+
+enum PassKind {
+    Scalar,         // a scalar, or an array (vector): one value
+    Direct,         // a small aggregate in registers: chunks[0..n]
+    ByValStack,     // an aggregate by value on the stack: size, align
+    X87,            // long double: on the stack in x87 format
+    ByRef,          // Microsoft x64: a copy, passed by address: size, align
+};
+
+// How one parameter is passed.
+struct ParamPass {
+    PassKind kind;
+    u32 size;
+    u32 align;
+    u32 n;
+    Chunk chunks[2];
+};
+
+// The largest aggregate passed in registers.
+static const u64 MAX_REG_AGG = 16;
+
+static AggClass Memory(u64 size)
+{
+    AggClass c;
+    c.memory = true;
+    c.size = (u32)size;
+    return c;
+}
+
+// One integer register holding `bytes` bytes.
+static AggClass OneInt(u64 bytes)
+{
+    AggClass c;
+    c.n = 1;
+    c.chunks[0].cls = RegClass::Int;
+    c.chunks[0].bytes = (u32)bytes;
+    return c;
+}
+
+// The frontend's `_Complex T` struct ({ re, im }) of element kind `k`.
+static bool IsComplexOf(Module *m, u32 ty, TypeKind k)
+{
+    Type t = m->types[ty];
+    if (t.kind != TypeKind::Struct || !t.has_name || t.fields.count != 2) return false;
+    if (t.name.size < 9 || t.name[0:9] != "_Complex ") return false;
+    for (u32 i = 0; i < 2; i++) {
+        if (m->types[m->fields[t.fields.first + i].ty].kind != k) return false;
+    }
+    return true;
+}
+
+// `_Complex long double`: System V's COMPLEX_X87, in memory as an argument
+// but returned in st(0) and st(1).
+bool IsComplexX87(Module *m, u32 ty) { return IsComplexOf(m, ty, TypeKind::Float80); }
+
+// A `_Complex long double` result in st(0)/st(1): x86-64 only.
+bool RetInX87Pair(Module *m, u32 ty) { return m->ptr_size == 8 && IsComplexX87(m, ty); }
+
+static bool ContainsX87(Module *m, u32 ty)
+{
+    Type t = m->types[ty];
+    if (t.kind == TypeKind::Float80) return true;
+    if (t.kind == TypeKind::Array) return ContainsX87(m, t.elem);
+    if (t.kind == TypeKind::Struct || t.kind == TypeKind::Union) {
+        for (u32 i = 0; i < t.fields.count; i++) {
+            if (ContainsX87(m, m->fields[t.fields.first + i].ty)) return true;
+        }
+    }
+    return false;
+}
+
+// Merge `cls` into each eightbyte [offset, offset + size) overlaps: Int
+// wins over Sse. `classes` holds 0 (none yet), 1 Int or 2 Sse.
+static void Merge(u8 *classes, u64 offset, u64 size, RegClass cls)
+{
+    if (size == 0) return;
+    for (u64 i = offset / 8; i <= (offset + size - 1) / 8 && i < 2; i++)
+        classes[i] = (classes[i] == 1 || cls == RegClass::Int) ? 1 : 2;
+}
+
+// Merges each scalar's class into the eightbytes it covers; false when the
+// aggregate can't go in registers (x87).
+static bool ClassifyInto(Module *m, u32 ty, u64 offset, u8 *classes)
+{
+    Type t = m->types[ty];
+    TypeKind k = t.kind;
+    if (k == TypeKind::Bool || k == TypeKind::Int || k == TypeKind::Pointer) {
+        Merge(classes, offset, SizeOf(m, ty), RegClass::Int);
+    } else if (k == TypeKind::Float32 || k == TypeKind::Float64) {
+        Merge(classes, offset, SizeOf(m, ty), RegClass::Sse);
+    } else if (k == TypeKind::Float80) {
+        return false;
+    } else if (k == TypeKind::Array) {
+        u64 esz = SizeOf(m, t.elem);
+        for (u64 i = 0; i < t.len; i++) {
+            if (!ClassifyInto(m, t.elem, offset + i * esz, classes)) return false;
+        }
+    } else if (k == TypeKind::Struct) {
+        for (u32 i = 0; i < t.fields.count; i++) {
+            if (!ClassifyInto(m, m->fields[t.fields.first + i].ty, offset + FieldOffset(m, ty, i), classes))
+                return false;
+        }
+    } else if (k == TypeKind::Union) {
+        // Every member is at the union's start.
+        for (u32 i = 0; i < t.fields.count; i++) {
+            if (!ClassifyInto(m, m->fields[t.fields.first + i].ty, offset, classes)) return false;
+        }
+    }
+    return true;
+}
+
+// How struct or union `ty` travels under System V.
+AggClass ClassifyAgg(Module *m, u32 ty)
+{
+    u64 size = SizeOf(m, ty);
+    // i386: always in memory, but `_Complex float` comes back in edx:eax.
+    if (m->ptr_size == 4)
+        return IsComplexOf(m, ty, TypeKind::Float32) ? OneInt(8) : Memory(size);
+    // An empty aggregate (GNU): memory, so there are no empty chunks.
+    if (size == 0 || size > MAX_REG_AGG || ContainsX87(m, ty))
+        return Memory(size);
+    u8 classes[2] = { 0, 0 };
+    if (!ClassifyInto(m, ty, 0, classes))
+        return Memory(size);
+    AggClass c;
+    c.n = (u32)((size + 7) / 8);
+    for (u32 i = 0; i < c.n; i++) {
+        c.chunks[i].cls = classes[i] == 2 ? RegClass::Sse : RegClass::Int;
+        c.chunks[i].offset = i * 8;
+        u64 left = size - i * 8;
+        c.chunks[i].bytes = (u32)(left < 8 ? left : 8);
+    }
+    return c;
+}
+
+// A System V result of type `ty` uses the hidden pointer.
+bool RetInMemory(Module *m, u32 ty)
+{
+    TypeKind k = m->types[ty].kind;
+    if (k == TypeKind::Array) return true;
+    if (m->ptr_size == 8 && IsComplexX87(m, ty)) return false;
+    if (k == TypeKind::Struct || k == TypeKind::Union) return ClassifyAgg(m, ty).memory;
+    return false;
+}
+
+// Microsoft x64 passes and returns an aggregate of 1, 2, 4 or 8 bytes in one
+// integer register, any other by reference.
+static bool Win64InReg(u64 size) { return size == 1 || size == 2 || size == 4 || size == 8; }
+
+static ParamPass Pass(PassKind kind)
+{
+    ParamPass p;
+    p.kind = kind;
+    return p;
+}
+
+// How a parameter of type `ty` is passed under `cc`, on its own (ArgRegs
+// says what happens when the registers run out).
+ParamPass ClassifyParam(Module *m, u32 ty, u8 cc)
+{
+    TypeKind k = m->types[ty].kind;
+    bool agg = k == TypeKind::Struct || k == TypeKind::Union;
+    if (cc == CC_WIN64) {
+        if (!agg && k != TypeKind::Array) return Pass(PassKind::Scalar);
+        u64 size = SizeOf(m, ty);
+        ParamPass p;
+        if (Win64InReg(size)) {
+            p.kind = PassKind::Direct;
+            p.n = 1;
+            p.chunks[0].cls = RegClass::Int;
+            p.chunks[0].bytes = (u32)size;
+        } else {
+            p.kind = PassKind::ByRef;
+            p.size = (u32)size;
+            p.align = (u32)AlignOf(m, ty);
+        }
+        return p;
+    }
+    if (k == TypeKind::Float80) return Pass(PassKind::X87);
+    if (!agg) return Pass(PassKind::Scalar);
+    AggClass c = ClassifyAgg(m, ty);
+    ParamPass p;
+    if (c.memory) {
+        p.kind = PassKind::ByValStack;
+        p.size = c.size;
+        p.align = (u32)AlignOf(m, ty);
+    } else {
+        p.kind = PassKind::Direct;
+        p.n = c.n;
+        p.chunks[0] = c.chunks[0];
+        p.chunks[1] = c.chunks[1];
+    }
+    return p;
+}
+
+// How a struct or union result comes back under `cc`.
+AggClass ClassifyRet(Module *m, u32 ty, u8 cc)
+{
+    if (cc == CC_SYSV) return ClassifyAgg(m, ty);
+    u64 size = SizeOf(m, ty);
+    return Win64InReg(size) ? OneInt(size) : Memory(size);
+}
+
+// A result of type `ty` uses the hidden pointer under `cc`.
+bool RetInMemoryCc(Module *m, u32 ty, u8 cc)
+{
+    if (cc == CC_SYSV) return RetInMemory(m, ty);
+    TypeKind k = m->types[ty].kind;
+    if (k == TypeKind::Struct || k == TypeKind::Union || k == TypeKind::Array)
+        return !Win64InReg(SizeOf(m, ty));
+    return false;
+}
+
+// A call's arguments in order, as the registers run out: under System V an
+// aggregate whose eightbytes don't all fit in the free integer and SSE
+// registers goes, whole, on the stack, and the registers stay free for the
+// arguments after it. (Microsoft x64 assigns registers by position.)
+struct ArgRegs {
+    u32 gp;
+    u32 fp;
+    u8 cc;
+    u32 ptr_size;
+
+    // A variadic scalar argument: an SSE register when `is_float`, else an
+    // integer one.
+    void note_scalar(ArgRegs *self, bool is_float)
+    {
+        if (is_float) {
+            if (self->fp > 0) self->fp--;
+        } else if (self->gp > 0) {
+            self->gp--;
+        }
+    }
+
+    // How the next argument, of type `ty`, is passed.
+    ParamPass next(ArgRegs *self, Module *m, u32 ty)
+    {
+        ParamPass p = ClassifyParam(m, ty, self->cc);
+        if (self->cc != CC_SYSV || self->ptr_size != 8) return p;
+        if (p.kind == PassKind::Direct) {
+            u32 gp = 0;
+            for (u32 i = 0; i < p.n; i++) {
+                if (p.chunks[i].cls == RegClass::Int) gp++;
+            }
+            u32 fp = p.n - gp;
+            if (gp > self->gp || fp > self->fp) {
+                ParamPass s;
+                s.kind = PassKind::ByValStack;
+                s.size = (u32)SizeOf(m, ty);
+                s.align = (u32)AlignOf(m, ty);
+                return s;
+            }
+            self->gp -= gp;
+            self->fp -= fp;
+        } else if (p.kind == PassKind::Scalar) {
+            Type t = m->types[ty];
+            if (t.kind == TypeKind::Float32 || t.kind == TypeKind::Float64) {
+                if (self->fp > 0) self->fp--;
+            } else if (t.kind == TypeKind::Int && t.bits > 64) {
+                self->gp = self->gp > 2 ? self->gp - 2 : 0;
+            } else if (self->gp > 0) {
+                self->gp--;
+            }
+        }
+        return p;
+    }
+};
+
+ArgRegs NewArgRegs(u32 ptr_size, u8 cc)
+{
+    ArgRegs r;
+    r.gp = 6;
+    r.fp = 8;
+    r.cc = cc;
+    r.ptr_size = ptr_size;
+    return r;
+}

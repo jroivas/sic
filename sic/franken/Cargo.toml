@@ -21,6 +21,8 @@ llvm = ["sic/llvm"]
 [dependencies]
 sic = { path = "../../siccomp/crates/sic", default-features = false }
 sic-frontend = { path = "../../siccomp/crates/sic-frontend" }
+sic-ir = { path = "../../siccomp/crates/sic-ir" }
+sic-sir = { path = "../../siccomp/crates/sic-sir" }
 
 # Its own workspace: not one of siccomp's.
 [workspace]

@@ -1,0 +1,216 @@
+// Layout: the size and alignment of each type, and where a struct's fields
+// are, for m->ptr_size-byte pointers. The rules of Rust's sic-ir (types.rs):
+// System V x86-64, or i386 with 4-byte pointers; bit-fields share storage
+// units; `packed`, `#pragma pack`, `aligned(n)` on members and on the type,
+// and sic's field reordering. Back-end agnostic: the back ends, the optimizer
+// and the lowering use it.
+module ir;
+
+import std;
+
+// A type's layout, computed on first use (Module.layouts, by type index).
+// A struct's field offsets are `count` entries of Module.layout_offsets
+// and Module.layout_bits from `offsets`, by declaration index.
+struct TypeLayout {
+    bool done;
+    u64 size;
+    u64 align;
+    u32 offsets;
+};
+
+static u64 RoundUp(u64 pos, u64 align)
+{
+    if (align == 0) return pos;
+    return (pos + align - 1) / align * align;
+}
+
+static u64 Max(u64 a, u64 b) { return a > b ? a : b; }
+
+// Field `idx`'s bit-field width: -1 when it is no bit-field.
+static i64 BitfieldWidth(Module *m, Type t, u32 idx)
+{
+    if (idx >= t.bitfields.count) return -1;
+    OptInt w = m->opts[t.bitfields.first + idx];
+    return w.has ? w.v : -1;
+}
+
+// Member `idx` is packed: the whole type is, or the member is.
+static bool FieldIsPacked(Module *m, Type t, u32 idx)
+{
+    if (t.packed) return true;
+    if (t.kind == TypeKind::Struct && t.pack_limit.has && t.pack_limit.v == 1) return true;
+    return idx < t.fpacked.count && m->nums[t.fpacked.first + idx] != 0;
+}
+
+// The alignment of member `idx` of a struct or union: its type's, or 1 when
+// packed, raised by an `aligned(n)` on it (which wins over packing), capped
+// by `#pragma pack`.
+u64 MemberAlign(Module *m, u32 ty, u32 idx)
+{
+    Type t = m->types[ty];
+    u32 fty = m->fields[t.fields.first + idx].ty;
+    u64 natural = FieldIsPacked(m, t, idx) ? 1 : AlignOf(m, fty);
+    u64 over = 0;
+    if (idx < t.aligns.count) {
+        OptInt a = m->opts[t.aligns.first + idx];
+        if (a.has) over = (u64)a.v;
+    }
+    u64 align = Max(natural, over);
+    if (t.pack_limit.has && (u64)t.pack_limit.v < align)
+        align = (u64)t.pack_limit.v;
+    return Max(align, 1);
+}
+
+static TypeLayout Layout(Module *m, u32 ty)
+{
+    while (m->layouts.size < m->types.size) {
+        TypeLayout empty;
+        m->layouts.add(empty);
+    }
+    if (!m->layouts[ty].done) {
+        if (m->types[ty].kind == TypeKind::Struct)
+            LayoutStruct(m, ty);
+        else
+            LayoutOther(m, ty);
+        m->layouts[ty].done = true;
+    }
+    return m->layouts[ty];
+}
+
+static void LayoutOther(Module *m, u32 ty)
+{
+    Type t = m->types[ty];
+    u64 ps = m->ptr_size;
+    u64 size = 0;
+    u64 align = 1;
+    TypeKind k = t.kind;
+    if (k == TypeKind::Bool) {
+        size = 1;
+    } else if (k == TypeKind::Int) {
+        size = ((u64)t.bits + 7) / 8;
+        // __int128 is 16-aligned on x86-64; on i386 no scalar aligns past 4.
+        align = ps == 4 ? (size < 4 ? size : 4) : (size < 16 ? size : 16);
+    } else if (k == TypeKind::Float32) {
+        size = 4;
+        align = 4;
+    } else if (k == TypeKind::Float64) {
+        size = 8;
+        align = ps == 4 ? 4 : 8;
+    } else if (k == TypeKind::Float80) {
+        size = ps == 4 ? 12 : 16;
+        align = ps == 4 ? 4 : 16;
+    } else if (k == TypeKind::Pointer) {
+        size = ps;
+        align = ps;
+    } else if (k == TypeKind::Array) {
+        size = SizeOf(m, t.elem) * t.len;
+        align = AlignOf(m, t.elem);
+    } else if (k == TypeKind::Union) {
+        u64 max = 0;
+        for (u32 i = 0; i < t.fields.count; i++) {
+            max = Max(max, SizeOf(m, m->fields[t.fields.first + i].ty));
+            align = Max(align, MemberAlign(m, ty, i));
+        }
+        if (t.min_align.has) align = Max(align, (u64)t.min_align.v);
+        // Rounded up to the alignment, which an `aligned(n)` can raise above
+        // the largest member's size.
+        size = RoundUp(max, align);
+    }
+    // Void and Function: size 0, alignment 1.
+    m->layouts[ty].size = size;
+    m->layouts[ty].align = align;
+}
+
+// The System V bit-field rules: consecutive bit-fields share a storage unit
+// of their declared type's size; one that would cross the unit's end starts
+// a new one. Fields are placed in the reordering's order when there is one,
+// and offsets kept by declaration index.
+static void LayoutStruct(Module *m, u32 ty)
+{
+    Type t = m->types[ty];
+    u32 n = t.fields.count;
+    u32 first = (u32)m->layout_offsets.size;
+    for (u32 i = 0; i < n; i++) {
+        m->layout_offsets.add(0);
+        m->layout_bits.add(0);
+    }
+    u64 bit_pos = 0;
+    u64 max_align = 1;
+    bool ordered = t.has_order && t.order.count == n;
+    for (u32 j = 0; j < n; j++) {
+        u32 i = ordered ? (u32)m->nums[t.order.first + j] : j;
+        Field f = m->fields[t.fields.first + i];
+        u64 align = MemberAlign(m, ty, i);
+        u64 size = SizeOf(m, f.ty);
+        i64 width = BitfieldWidth(m, t, i);
+        if (width < 0) {
+            max_align = Max(max_align, align);
+            bit_pos = RoundUp(bit_pos, align * 8);
+            m->layout_offsets[first + i] = bit_pos / 8;
+            bit_pos += size * 8;
+            continue;
+        }
+        // An unnamed bit-field does not align the struct.
+        if (f.name != "") max_align = Max(max_align, align);
+        u64 w = (u64)width;
+        if (w == 0) {
+            // Zero width: the next field starts at the type's alignment.
+            bit_pos = RoundUp(bit_pos, align * 8);
+            m->layout_offsets[first + i] = bit_pos / 8;
+            continue;
+        }
+        u64 unit = size * 8;
+        if (FieldIsPacked(m, t, i)) {
+            // Packed: no unit boundaries; read from the field's first byte.
+            m->layout_offsets[first + i] = bit_pos / 8;
+            m->layout_bits[first + i] = (u32)(bit_pos % 8);
+            bit_pos += w;
+            continue;
+        }
+        if (unit > 0 && bit_pos % unit + w > unit)
+            bit_pos = RoundUp(bit_pos, unit);
+        u64 start = unit > 0 ? bit_pos / unit * unit : bit_pos;
+        m->layout_offsets[first + i] = start / 8;
+        m->layout_bits[first + i] = (u32)(bit_pos - start);
+        bit_pos += w;
+    }
+    // An `aligned(n)`, on the type or a member, raises the alignment and so
+    // the trailing padding, even when packed.
+    u64 eff = max_align;
+    if (t.min_align.has) eff = Max(eff, (u64)t.min_align.v);
+    u64 total = RoundUp(bit_pos, eff * 8);
+
+    // The alignment: every member's but an unnamed bit-field's, and the type's.
+    u64 align = 1;
+    for (u32 i = 0; i < n; i++) {
+        if (m->fields[t.fields.first + i].name == "" && BitfieldWidth(m, t, i) >= 0) continue;
+        align = Max(align, MemberAlign(m, ty, i));
+    }
+    if (t.min_align.has) align = Max(align, (u64)t.min_align.v);
+
+    m->layouts[ty].size = (total + 7) / 8;
+    m->layouts[ty].align = align;
+    m->layouts[ty].offsets = first;
+}
+
+// The size in bytes of type `ty`.
+u64 SizeOf(Module *m, u32 ty) { return Layout(m, ty).size; }
+
+// The alignment in bytes of type `ty`.
+u64 AlignOf(Module *m, u32 ty) { return Layout(m, ty).align; }
+
+// The byte offset of field `idx` (by declaration) of struct `ty`: for a
+// bit-field, of its storage unit.
+u64 FieldOffset(Module *m, u32 ty, u32 idx)
+{
+    u32 at = Layout(m, ty).offsets;
+    return m->layout_offsets[at + idx];
+}
+
+// The bit offset of bit-field `idx` of struct `ty` in its storage unit (0
+// for a field that is no bit-field).
+u32 FieldBitOffset(Module *m, u32 ty, u32 idx)
+{
+    u32 at = Layout(m, ty).offsets;
+    return m->layout_bits[at + idx];
+}

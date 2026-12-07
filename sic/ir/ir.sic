@@ -262,6 +262,12 @@ struct Module {
     list<string> sic_module_deps;
     list<FnDefaults> sic_fn_defaults;
 
+    // Derived, not in the file: layout.sic's sizes, alignments and field
+    // offsets, by type index, computed on first use.
+    list<TypeLayout> layouts;
+    list<u64> layout_offsets;
+    list<u32> layout_bits;
+
     // The index of string `s` in `strings`, added if it isn't there.
     u32 intern(Module *self, string s)
     {

@@ -2,6 +2,8 @@
 // `SIC_SIR_ROUNDTRIP=sic` hands each module's `.sir` bytes (written by Rust)
 // to RoundTrip, which reads them with ir::ReadSir and writes them again with
 // ir::WriteSir; the driver compares the two (sic/design/sir.md, tests 3 and 4).
+// Facts gives what ir computes about each type (layout, ABI classes), for
+// franken to compare with sic-ir's.
 // Structs with list fields don't cross --emit-crate, so the module stays here
 // and only bytes go across.
 module irtrip;
@@ -43,4 +45,81 @@ void Free(Bytes *b)
     if (b->data != NULL) del b->data;
     b->data = NULL;
     b->size = 0;
+}
+
+static void Chunks(std::buffer::Buffer *b, u32 n, ir::Chunk *c)
+{
+    b->append_string("D");
+    for (u32 i = 0; i < n; i++)
+        b->append_string(std::Fmt("{}{}+{}", c[i].cls == ir::RegClass::Int ? "i" : "s", c[i].offset, c[i].bytes));
+}
+
+static void Pass(std::buffer::Buffer *b, ir::ParamPass p)
+{
+    ir::PassKind k = p.kind;
+    if (k == ir::PassKind::Scalar) b->append_string("S");
+    else if (k == ir::PassKind::X87) b->append_string("X");
+    else if (k == ir::PassKind::ByValStack) b->append_string(std::Fmt("V{}/{}", p.size, p.align));
+    else if (k == ir::PassKind::ByRef) b->append_string(std::Fmt("R{}/{}", p.size, p.align));
+    else Chunks(b, p.n, p.chunks);
+}
+
+static void Agg(std::buffer::Buffer *b, ir::AggClass c)
+{
+    if (c.memory) b->append_string(std::Fmt("M{}", c.size));
+    else Chunks(b, c.n, c.chunks);
+}
+
+// One line per type of `sir`: `index s<size> a<align>`, then by kind its
+// fields' offsets (`byte.bit.align`), how it is passed and returned under
+// System V and Microsoft x64, and a function type's parameters in order.
+Bytes Facts(string sir)
+{
+    Bytes out;
+    ir::Module m;
+    string err = ir::ReadSir((u8 *)sir.data, sir.size, &m);
+    if (err != "") {
+        out.error = err;
+        return out;
+    }
+    std::buffer::Buffer b;
+    for (u32 ty = 0; ty < (u32)m.types.size; ty++) {
+        ir::Type t = m.types[ty];
+        ir::TypeKind k = t.kind;
+        b.append_string(std::Fmt("{} s{} a{}", ty, ir::SizeOf(&m, ty), ir::AlignOf(&m, ty)));
+        if (k == ir::TypeKind::Struct || k == ir::TypeKind::Union) {
+            b.append_string(" f");
+            for (u32 i = 0; i < t.fields.count; i++) {
+                if (k == ir::TypeKind::Struct)
+                    b.append_string(std::Fmt(" {}.{}.{}", ir::FieldOffset(&m, ty, i), ir::FieldBitOffset(&m, ty, i),
+                                             ir::MemberAlign(&m, ty, i)));
+                else
+                    b.append_string(std::Fmt(" {}", ir::MemberAlign(&m, ty, i)));
+            }
+            b.append_string(" rs:");
+            Agg(&b, ir::ClassifyRet(&m, ty, ir::CC_SYSV));
+            b.append_string(" rw:");
+            Agg(&b, ir::ClassifyRet(&m, ty, ir::CC_WIN64));
+        }
+        if (k == ir::TypeKind::Struct || k == ir::TypeKind::Union || k == ir::TypeKind::Array || k == ir::TypeKind::Float80) {
+            b.append_string(" ps:");
+            Pass(&b, ir::ClassifyParam(&m, ty, ir::CC_SYSV));
+            b.append_string(" pw:");
+            Pass(&b, ir::ClassifyParam(&m, ty, ir::CC_WIN64));
+            b.append_string(std::Fmt(" m{}{} x{}", ir::RetInMemoryCc(&m, ty, ir::CC_SYSV) ? 1 : 0,
+                                     ir::RetInMemoryCc(&m, ty, ir::CC_WIN64) ? 1 : 0, ir::RetInX87Pair(&m, ty) ? 1 : 0));
+        }
+        if (k == ir::TypeKind::Function) {
+            b.append_string(" p");
+            ir::ArgRegs regs = ir::NewArgRegs(m.ptr_size, t.cc);
+            for (u32 i = 0; i < t.params.count; i++) {
+                b.append_string(" ");
+                Pass(&b, regs.next(&m, (u32)m.nums[t.params.first + i]));
+            }
+        }
+        b.append_string("\n");
+    }
+    out.size = b.size;
+    out.data = b.take();
+    return out;
 }
