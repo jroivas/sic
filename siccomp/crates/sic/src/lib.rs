@@ -1903,6 +1903,16 @@ fn emit_folder_module(dir: &str, args: &Args) -> Result<(), Box<dyn std::error::
     let name = module_name.ok_or_else(|| format!(
         "--emit-module: no `.sic` file in '{}' declares a `module`", dir))?;
 
+    // The files have no order, so a function sees every file's globals and
+    // constants, as it sees their types and functions: the definitions go
+    // after all else (the declarations keep their order).
+    if used_files.len() > 1 {
+        let (defs, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut combined.decls).into_iter()
+            .partition(|d| matches!(d, sic_frontend::ast::Decl::Func { body: Some(_), .. }));
+        combined.decls = rest;
+        combined.decls.extend(defs);
+    }
+
     // Lower the combined unit once so intra-module references across files resolve.
     let mut ir_module = lower_tu(&combined, sic_frontend::Lang::Sic, &name, args)?;
     sir_roundtrip(&mut ir_module)?;
