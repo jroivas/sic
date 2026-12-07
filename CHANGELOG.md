@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.3.3 (unreleased)
+## 0.3.3 (2026-12-07)
+
+Fixes the compiler written in SIC (0.4, `sic/`) ran into: folder modules whose
+files share their types and keep their statics, as C files do, and calls that
+ran twice or reached the wrong name.
 
 ### Fixes
 
