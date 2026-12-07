@@ -314,8 +314,8 @@ when it blocks a part. Some will show up soon:
   and macros; a `static` is its file's own (as in C), `private` is shared by
   the module's files but not exported. Module `ir` is `ir.sic` (the types) and
   `sir.sic` (the reader and writer).
-- Imported enum variants shadow functions of the same name (`cbor::Major::Map`
-  hid a test's `Map()`); harmless, but surprising.
+- Done (0.3.3): a call goes to a function before an enum variant of the
+  same name (`cbor::Major::Map` hid a test's `Map()`).
 
 ## Done when (0.4.0)
 

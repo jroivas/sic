@@ -166,7 +166,7 @@ static void Refuses(string hex, string want)
 }
 
 // A module map with `extra` top-level items appended (n more pairs).
-static string ModuleMap(u64 n, string extra)
+static string Map(u64 n, string extra)
 {
     // format "sir", version 1, target, ptr_size 8, strings [""], types [],
     // name 0, globals [], functions [], externs []
@@ -197,13 +197,13 @@ static void TestRefusals()
     Refuses("a0", "not a .sir file: no self-describe tag");
     Refuses("d9d9f780", "not a .sir file: no top-level map");
     Refuses("d9d9f7a0", "missing key `format`");
-    Refuses(ModuleMap(0, ""), "");
+    Refuses(Map(0, ""), "");
     // An unknown key is skipped; one in `requires` is refused.
-    Refuses(ModuleMap(1, "63666f6f01"), "");
-    Refuses(ModuleMap(1, "687265717569726573816366756e"), "the file requires `fun`, which this sic does not know");
-    Refuses(ModuleMap(1, "67676c6f62616c7380"), "key `globals` twice");
+    Refuses(Map(1, "63666f6f01"), "");
+    Refuses(Map(1, "687265717569726573816366756e"), "the file requires `fun`, which this sic does not know");
+    Refuses(Map(1, "67676c6f62616c7380"), "key `globals` twice");
     // Bytes after the map.
-    Refuses(ModuleMap(0, "") + "00", "data after the module at byte 119");
+    Refuses(Map(0, "") + "00", "data after the module at byte 119");
 }
 
 int main(int argc, char **argv)
