@@ -1,0 +1,60 @@
+// `long double`: x87 80-bit extended precision in a 16-byte slot. sic
+// computes it as a double but keeps the 80-bit format in memory and at C
+// boundaries; the back ends convert there with these helpers, emitted as
+// module-local machine code. Rust's sic-ir f80.rs.
+//
+//   __sic_f80_load:  fldt (%rdi); fstpl -8(%rsp); movsd -8(%rsp),%xmm0; ret
+//   __sic_f80_store: movsd %xmm0,-8(%rsp); fldl -8(%rsp); fstpt (%rdi); ret
+//   __sic_f80_st0:   fstpl -8(%rsp); movsd -8(%rsp),%xmm0; ret   (pop st(0))
+//   __sic_f80_ret:   movsd %xmm0,-8(%rsp); fldl -8(%rsp); ret    (push st(0))
+module ir;
+
+import std;
+
+const string F80_LOAD = "__sic_f80_load";
+const string F80_STORE = "__sic_f80_store";
+const string F80_ST0 = "__sic_f80_st0";
+const string F80_RET = "__sic_f80_ret";
+
+// The machine code of helper `name` as bytes, or "" if it is none.
+string F80HelperCode(string name)
+{
+    if (name == F80_LOAD) return "\xdb\x2f\xdd\x5c\x24\xf8\xf2\x0f\x10\x44\x24\xf8\xc3";
+    if (name == F80_STORE) return "\xf2\x0f\x11\x44\x24\xf8\xdd\x44\x24\xf8\xdb\x3f\xc3";
+    if (name == F80_ST0) return "\xdd\x5c\x24\xf8\xf2\x0f\x10\x44\x24\xf8\xc3";
+    if (name == F80_RET) return "\xf2\x0f\x11\x44\x24\xf8\xdd\x44\x24\xf8\xc3";
+    return "";
+}
+
+// The 16-byte memory image of the double with bits `bits` as an x87
+// extended value: 10 significant bytes, little-endian, then 6 zero bytes.
+// Exact: every double (subnormals, infinities, NaNs) is representable.
+string F64ToF80(u64 bits)
+{
+    u64 sign = bits >> 63;
+    u64 exp = (bits >> 52) & 0x7ff;
+    u64 frac = bits & (((u64)1 << 52) - 1);
+    u64 e80 = 0;
+    u64 mant = 0;
+    if (exp == 0) {
+        if (frac != 0) {
+            // A subnormal, frac * 2^-1074: normalized, with the integer bit.
+            u64 lz = 0;
+            while ((frac << lz) >> 63 == 0) lz++;
+            e80 = 15372 - lz;
+            mant = frac << lz;
+        }
+    } else if (exp == 0x7ff) {
+        e80 = 0x7fff;
+        mant = ((u64)1 << 63) | (frac << 11);
+    } else {
+        e80 = exp - 1023 + 16383;
+        mant = ((u64)1 << 63) | (frac << 11);
+    }
+    u8 out[16];
+    for (u32 i = 0; i < 8; i++) out[i] = (u8)(mant >> (i * 8));
+    u64 top = (sign << 15) | e80;
+    out[8] = (u8)top;
+    out[9] = (u8)(top >> 8);
+    return string.create(out, 16).dup;
+}

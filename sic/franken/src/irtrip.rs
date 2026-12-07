@@ -5,7 +5,8 @@
 //! sic-ir's.
 
 use sic_ir::abi::{classify_params, classify_param_cc, classify_ret_cc, ret_in_memory_cc, ret_in_x87_pair, AggClass, Chunk, ParamPass, RegClass};
-use sic_ir::{CallConv, Type};
+use sic_ir::analysis::{store_type, value_types};
+use sic_ir::{CallConv, Instr, Type};
 use std::fmt::Write;
 
 #[allow(dead_code, unused_imports, clippy::all)]
@@ -65,7 +66,8 @@ fn agg(out: &mut String, c: &AggClass) {
 
 /// irtrip.sic's `Facts`, from sic-ir.
 fn facts(sir: &[u8]) -> Result<String, String> {
-    let (types, ps) = sic_sir::types(sir)?;
+    let (types, target) = sic_sir::types(sir)?;
+    let ps = target.ptr_size;
     let mut out = String::new();
     for (i, t) in types.iter().enumerate() {
         let _ = write!(out, "{} s{} a{}", i, t.size_of(ps), t.align_of(ps));
@@ -106,5 +108,55 @@ fn facts(sir: &[u8]) -> Result<String, String> {
         }
         out.push('\n');
     }
+    analysis(&mut out, sir, &types, &target)?;
     Ok(out)
+}
+
+/// irtrip.sic's `TypeName`: the type's index in the file's table, or its shape.
+fn type_name(types: &[Type], t: &Type) -> String {
+    if let Some(i) = types.iter().position(|x| x == t) { return i.to_string(); }
+    match t {
+        Type::Pointer(p) => format!("*{}", type_name(types, p)),
+        Type::Bool => "bool".into(),
+        Type::Void => "void".into(),
+        Type::Float64 => "f64".into(),
+        Type::Int { bits, signed } => format!("{}{}", if *signed { "i" } else { "u" }, bits),
+        _ => "?".into(),
+    }
+}
+
+fn set<T: Copy + Ord + std::fmt::Display>(out: &mut String, what: &str, s: impl IntoIterator<Item = T>) {
+    let mut v: Vec<T> = s.into_iter().collect();
+    v.sort();
+    out.push_str(what);
+    for x in v { let _ = write!(out, " {}", x); }
+}
+
+/// irtrip.sic's `Analysis`, from sic-ir.
+fn analysis(out: &mut String, sir: &[u8], types: &[Type], target: &sic_sir::Target) -> Result<(), String> {
+    let m = sic_sir::read(sir, target)?;
+    set(out, "live f", m.reachable_functions());
+    set(out, " g", m.used_globals());
+    set(out, " x", m.used_externs());
+    out.push('\n');
+    for (fi, f) in m.functions.iter().enumerate() {
+        let vt = value_types(f);
+        let _ = write!(out, "fn {}:", fi);
+        let mut ids: Vec<&u32> = vt.keys().collect();
+        ids.sort();
+        for id in ids { let _ = write!(out, " {}={}", id, type_name(types, &vt[id])); }
+        out.push_str(" st");
+        for bb in &f.blocks {
+            for i in &bb.instrs {
+                if let Instr::Store { val, .. } | Instr::VolatileStore { val, .. } = i {
+                    match store_type(&vt, val) {
+                        Some(t) => { let _ = write!(out, " {}", type_name(types, &t)); }
+                        None => out.push_str(" -"),
+                    }
+                }
+            }
+        }
+        out.push('\n');
+    }
+    Ok(())
 }

@@ -1,0 +1,273 @@
+// Facts about a module that a back end needs and the IR doesn't state: the
+// type of every value, the width of a store, what is live (and so emitted),
+// and the names assembler text uses. Rust's sic-ir analysis.rs and module.rs.
+module ir;
+
+import std;
+
+// The value id of parameter 0: parameters are numbered from here.
+const u32 PARAM_VAL_BASE = 0x10000;
+
+// Calls `out->add` on each operand of `in`, its callee included (Call's a,
+// VlaAlloc's and DynAlloca's allocator, VlaFree's free).
+static void Operands(Function *f, Instr in, list<Val> *out)
+{
+    if (in.a.kind != ValKind::None) out->add(in.a);
+    if (in.b.kind != ValKind::None) out->add(in.b);
+    if (in.c.kind != ValKind::None) out->add(in.c);
+    for (u32 i = 0; i < in.args.count; i++)
+        out->add(f->operands[in.args.first + i]);
+    if (in.op == Op::InlineAsm) {
+        Asm a = f->asms[(u32)in.imm];
+        for (u32 i = 0; i < a.outputs.count; i++)
+            out->add(f->asm_operands[a.outputs.first + i].v);
+        for (u32 i = 0; i < a.args.count; i++)
+            out->add(f->asm_operands[a.args.first + i].v);
+    }
+}
+
+// The operands of every instruction and terminator of `f`.
+static void FunctionOperands(Function *f, list<Val> *out)
+{
+    for (usize b = 0; b < f->blocks.size; b++) {
+        Block blk = f->blocks[b];
+        for (usize i = 0; i < blk.instrs.size; i++)
+            Operands(f, blk.instrs[i], out);
+        TermKind k = blk.term.kind;
+        if ((k == TermKind::Ret || k == TermKind::CondJump || k == TermKind::Switch)
+            && blk.term.v.kind != ValKind::None)
+            out->add(blk.term.v);
+    }
+}
+
+static bool IsNameByte(u8 c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        || c == '_' || c == '.' || c == '$' || c >= 0x80;
+}
+
+static void AddWords(dict<string, u32> *names, string text)
+{
+    usize i = 0;
+    while (i < text.size) {
+        if (!IsNameByte(text[i])) {
+            i++;
+            continue;
+        }
+        usize start = i;
+        while (i < text.size && IsNameByte(text[i])) i++;
+        (*names)[text[start:i].dup] = 1;
+    }
+}
+
+// The identifiers in the unit's assembler text: what it names is used,
+// whatever the IR says. The text is file-scope asm, the out-of-line asm
+// helpers, and inline asm templates. A set: each name maps to 1.
+dict<string, u32> AsmNames(Module *m)
+{
+    dict<string, u32> names;
+    for (usize i = 0; i < m->asm_text_helpers.size; i++)
+        AddWords(&names, m->asm_text_helpers[i].b);
+    for (usize i = 0; i < m->file_asm.size; i++)
+        AddWords(&names, m->file_asm[i]);
+    for (usize fi = 0; fi < m->functions.size; fi++) {
+        Function f = m->functions[fi];
+        for (usize i = 0; i < f.asms.size; i++)
+            AddWords(&names, m->strings[f.asms[i].template]);
+    }
+    return names;
+}
+
+// What is emitted: the defined functions and the globals a root reaches,
+// and the externs those use. Roots: what is visible outside (not static),
+// constructors, `used`, what is in a named section, and what assembler text
+// names. By index; true is live.
+struct Live {
+    list<bool> funcs;
+    list<bool> globals;
+    list<bool> externs;
+};
+
+static void Mark(Live *l, list<u32> *work, Val v)
+{
+    if (v.kind == ValKind::Func) {
+        if (!l->funcs[v.id]) {
+            l->funcs[v.id] = true;
+            work->add(v.id * 2);
+        }
+    } else if (v.kind == ValKind::Global || v.kind == ValKind::GlobalAddr) {
+        if (!l->globals[v.id]) {
+            l->globals[v.id] = true;
+            work->add(v.id * 2 + 1);
+        }
+    }
+}
+
+Live LiveItems(Module *m)
+{
+    Live l;
+    for (usize i = 0; i < m->functions.size; i++) l.funcs.add(false);
+    for (usize i = 0; i < m->globals.size; i++) l.globals.add(false);
+    for (usize i = 0; i < m->externs.size; i++) l.externs.add(false);
+    dict<string, u32> in_asm = AsmNames(m);
+    dict<string, u32> used;
+    for (usize i = 0; i < m->used_functions.size; i++) used[m->used_functions[i]] = 1;
+    dict<string, u32> sections;
+    for (usize i = 0; i < m->data_sections.size; i++) sections[m->data_sections[i].a] = 1;
+
+    // An item on the work list: a function's index * 2, a global's * 2 + 1.
+    list<u32> work;
+    for (u32 i = 0; i < (u32)m->functions.size; i++) {
+        Function f = m->functions[i];
+        if (f.linkage != Linkage::Internal || f.ctor_kind >= 0 || used[f.name] != 0 || in_asm[f.name] != 0) {
+            l.funcs[i] = true;
+            work.add(i * 2);
+        }
+    }
+    for (u32 i = 0; i < (u32)m->globals.size; i++) {
+        Global g = m->globals[i];
+        bool hidden = g.linkage == Linkage::Internal || g.linkage == Linkage::Private || g.linkage == Linkage::Import;
+        if (!hidden || sections[g.name] != 0 || used[g.name] != 0 || in_asm[g.name] != 0) {
+            l.globals[i] = true;
+            work.add(i * 2 + 1);
+        }
+    }
+    while (work.size > 0) {
+        u32 item = work.pop();
+        u32 ix = item / 2;
+        if (item % 2 == 0) {
+            Function f = m->functions[ix];
+            list<Val> ops;
+            FunctionOperands(&f, &ops);
+            for (usize i = 0; i < ops.size; i++) Mark(&l, &work, ops[i]);
+            continue;
+        }
+        Val init = m->globals[ix].init;
+        if (init.kind == ValKind::GlobalAddr) {
+            Mark(&l, &work, init);
+        } else if (init.kind == ValKind::Aggregate) {
+            Range rl = m->consts[init.id].relocs;
+            for (u32 i = 0; i < rl.count; i++) {
+                Reloc r = m->relocs[rl.first + i];
+                Val v;
+                v.kind = r.kind;
+                v.id = r.target;
+                Mark(&l, &work, v);
+            }
+        }
+    }
+
+    // The externs: what a live function uses, or a live global's initializer
+    // points at. One used by a dead static function only is no symbol.
+    for (u32 i = 0; i < (u32)m->functions.size; i++) {
+        if (!l.funcs[i]) continue;
+        Function f = m->functions[i];
+        list<Val> ops;
+        FunctionOperands(&f, &ops);
+        for (usize j = 0; j < ops.size; j++) {
+            if (ops[j].kind == ValKind::Extern) l.externs[ops[j].id] = true;
+        }
+    }
+    for (u32 i = 0; i < (u32)m->globals.size; i++) {
+        Val init = m->globals[i].init;
+        if (!l.globals[i] || init.kind != ValKind::Aggregate) continue;
+        Range rl = m->consts[init.id].relocs;
+        for (u32 j = 0; j < rl.count; j++) {
+            Reloc r = m->relocs[rl.first + j];
+            if (r.kind == ValKind::Extern) l.externs[r.target] = true;
+        }
+    }
+    return l;
+}
+
+// The type of each value function `fi` defines, by value id, and of its
+// parameters (ids from PARAM_VAL_BASE); TypeOf reads them. An alloca is a
+// pointer to its slot's type; PtrOffset, whose result the IR doesn't type,
+// is a void*.
+struct ValueTypes {
+    list<u32> locals;    // by id: the type's index + 1, 0 for none
+    list<u32> params;    // by parameter: the type's index
+};
+
+ValueTypes ValueTypesOf(Module *m, u32 fi)
+{
+    ValueTypes vt;
+    Function f = m->functions[fi];
+    for (usize i = 0; i < f.params.size; i++) vt.params.add(f.params[i].ty);
+    Type t;
+    t.kind = TypeKind::Bool;
+    u32 bool_t = m->type(&t);
+    t.kind = TypeKind::Void;
+    u32 void_ptr = m->pointer_type(m->type(&t));
+    u32 i32_t = m->int_type(32, true);
+    for (usize b = 0; b < f.blocks.size; b++) {
+        Block blk = f.blocks[b];
+        for (usize i = 0; i < blk.instrs.size; i++) {
+            Instr in = blk.instrs[i];
+            Op op = in.op;
+            u32 ty;
+            if (op == Op::Alloca) {
+                ty = m->pointer_type(in.ty) + 1;
+            } else if (op == Op::Load || op == Op::LoadReadonly || op == Op::VolatileLoad || op == Op::BinOp
+                       || op == Op::UnaryOp || op == Op::Select || op == Op::VaArg || op == Op::BSwap
+                       || op == Op::AtomicLoad || op == Op::AtomicRmw || op == Op::AtomicCas || op == Op::Cast
+                       || op == Op::GetFieldPtr || op == Op::GetElemPtr) {
+                ty = in.ty + 1;
+            } else if (op == Op::Simd) {
+                ty = in.ty2 + 1;
+            } else if (op == Op::Cmp) {
+                ty = bool_t + 1;
+            } else if (op == Op::VecMoveMask) {
+                ty = i32_t + 1;
+            } else if (op == Op::Call || op == Op::CallIndirect) {
+                if ((in.flags & HAS_DEST) == 0) continue;
+                ty = in.ty + 1;
+            } else if (op == Op::PtrOffset || op == Op::ReturnAddress || op == Op::FrameAddress
+                       || op == Op::VlaAlloc || op == Op::DynAlloca) {
+                ty = void_ptr + 1;
+            } else {
+                continue;
+            }
+            while (vt.locals.size <= in.dest) vt.locals.add(0);
+            vt.locals[in.dest] = ty;
+        }
+    }
+    return vt;
+}
+
+// The type of local value `id` as an index + 1, or 0 when nothing defines it.
+u32 TypeOf(ValueTypes *vt, u32 id)
+{
+    if (id >= PARAM_VAL_BASE) {
+        u32 p = id - PARAM_VAL_BASE;
+        return p < vt->params.size ? vt->params[p] + 1 : 0;
+    }
+    return id < vt->locals.size ? vt->locals[id] : 0;
+}
+
+// What a Store of `v` writes, as a type index + 1 (0: unknown). The store
+// has no type of its own, and the pointer's doesn't count (`*(int *)p = v`
+// through a `long *`): it is the value's. A constant is an int unless it
+// needs more; null and addresses are pointers.
+u32 StoreType(Module *m, ValueTypes *vt, Val v)
+{
+    ValKind k = v.kind;
+    if (k == ValKind::Local) return TypeOf(vt, v.id);
+    Type t;
+    if (k == ValKind::Int) {
+        i64 x = (i64)v.bits;
+        return m->int_type(x >= -2147483648 && x <= 4294967295 ? 32 : 64, true) + 1;
+    }
+    if (k == ValKind::UInt) return m->int_type(v.bits <= 4294967295 ? 32 : 64, true) + 1;
+    if (k == ValKind::Float) {
+        t.kind = TypeKind::Float64;
+        return m->type(&t) + 1;
+    }
+    if (k == ValKind::Bool) {
+        t.kind = TypeKind::Bool;
+        return m->type(&t) + 1;
+    }
+    if (k == ValKind::Undef || k == ValKind::Zeroinit) return m->int_type(32, true) + 1;
+    t.kind = TypeKind::Void;
+    return m->pointer_type(m->type(&t)) + 1;
+}

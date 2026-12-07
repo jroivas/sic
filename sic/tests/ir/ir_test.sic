@@ -297,11 +297,26 @@ static void TestAbi()
           "i386 layout {i8 f64 i64}");
 }
 
+// f80.rs's known images, and a helper's code.
+static void TestF80()
+{
+    Check(ir::F64ToF80(0x3ff0000000000000) == "\x00\x00\x00\x00\x00\x00\x00\x80\xff\x3f\x00\x00\x00\x00\x00\x00", "f80 1.0");
+    Check(ir::F64ToF80(0xc000000000000000)[0:10] == "\x00\x00\x00\x00\x00\x00\x00\x80\x00\xc0", "f80 -2.0");
+    Check(ir::F64ToF80(0)[0:16] == "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", "f80 0.0");
+    // The smallest subnormal, 2^-1074: exponent 16383 - 1074 = 15309 (0x3bcd).
+    Check(ir::F64ToF80(1)[0:10] == "\x00\x00\x00\x00\x00\x00\x00\x80\xcd\x3b", "f80 2^-1074");
+    Check(ir::F64ToF80(0x7ff0000000000000)[0:10] == "\x00\x00\x00\x00\x00\x00\x00\x80\xff\x7f", "f80 inf");
+    Check(ir::AsmHelperCode("__sic_asm_pause") == "\xf3\x90\xc3" && ir::AsmHelperCode("__sic_asm_nope") == ""
+          && ir::AsmHelperCode("pause") == "", "asm helper code");
+    Check(ir::F80HelperCode(ir::F80_RET).size == 11 && ir::F80HelperCode("x") == "", "f80 helper code");
+}
+
 int main(int argc, char **argv)
 {
     TestBuilt();
     TestRefusals();
     TestAbi();
+    TestF80();
     for (i32 i = 1; i < argc; i++) {
         string name = string.create((u8 *)argv[i], strlen(argv[i]));
         std::buffer::Buffer data;

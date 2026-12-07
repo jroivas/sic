@@ -1,0 +1,37 @@
+// Machine code for the inline-asm helpers (x86-64 SysV): the front end
+// lowers each recognised GNU `asm` template to a call of one of these tiny
+// functions, and a back end emits the bytes as a module-local function.
+// Rust's sic-ir asm_helpers.rs, where the assembly of each is.
+module ir;
+
+import std;
+
+// The symbol prefix of every helper (`__sic_asm_rdtsc`, ...).
+const string ASM_HELPER_PREFIX = "__sic_asm_";
+
+// The machine code of helper `name` (the full symbol), or "" if it is none.
+string AsmHelperCode(string name)
+{
+    usize n = ASM_HELPER_PREFIX.size;
+    if (name.size <= n || name[0:n] != ASM_HELPER_PREFIX) return "";
+    string h = name[n:];
+    if (h == "rdtsc") return "\x0f\x31\x48\xc1\xe2\x20\x48\x09\xd0\xc3";
+    if (h == "rdtscp") return "\x0f\x01\xf9\x48\xc1\xe2\x20\x48\x09\xd0\xc3";
+    if (h == "cpuid") return "\x53\x89\xf8\x89\xf1\x49\x89\xd0\x0f\xa2\x41\x89\x00\x41\x89\x58\x04\x41\x89\x48\x08\x41\x89\x50\x0c\x5b\xc3";
+    if (h == "xgetbv") return "\x89\xf9\x0f\x01\xd0\x48\xc1\xe2\x20\x48\x09\xd0\xc3";
+    if (h == "pause") return "\xf3\x90\xc3";
+    if (h == "rsp") return "\x48\x8d\x44\x24\x08\xc3";
+    if (h == "barrier") return "\xc3";
+    if (h == "mfence") return "\x0f\xae\xf0\xc3";
+    if (h == "lfence") return "\x0f\xae\xe8\xc3";
+    if (h == "sfence") return "\x0f\xae\xf8\xc3";
+    if (h == "divq") return "\x49\x89\xd0\x48\x89\xf8\x48\x89\xf2\x49\xf7\xf0\x48\x89\x11\xc3";
+    if (h == "shld") return "\x89\xd1\x48\x89\xf8\x48\x0f\xa5\xf0\xc3";
+    if (h == "shrd") return "\x89\xd1\x48\x89\xf8\x48\x0f\xad\xf0\xc3";
+    if (h == "ldqa") return "\xc5\xf9\x6f\x06\xc5\xfa\x7f\x07\xc3";
+    if (h == "ldqu") return "\xc5\xfa\x6f\x06\xc5\xfa\x7f\x07\xc3";
+    if (h == "stqa") return "\xc5\xfa\x6f\x06\xc5\xf9\x7f\x07\xc3";
+    if (h == "stqu") return "\xc5\xfa\x6f\x06\xc5\xfa\x7f\x07\xc3";
+    if (h == "trap") return "\x0f\x0b";
+    return "";
+}

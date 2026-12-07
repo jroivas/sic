@@ -70,6 +70,61 @@ static void Agg(std::buffer::Buffer *b, ir::AggClass c)
     else Chunks(b, c.n, c.chunks);
 }
 
+// A type as the facts name it: its index in the file's table (the first
+// `n0`), or, made since, its shape.
+static string TypeName(ir::Module *m, u32 ty, u32 n0)
+{
+    if (ty < n0) return std::Fmt("{}", ty);
+    ir::Type t = m->types[ty];
+    if (t.kind == ir::TypeKind::Pointer) return "*" + TypeName(m, t.elem, n0);
+    if (t.kind == ir::TypeKind::Bool) return "bool";
+    if (t.kind == ir::TypeKind::Void) return "void";
+    if (t.kind == ir::TypeKind::Float64) return "f64";
+    if (t.kind == ir::TypeKind::Int) return std::Fmt("{}{}", t.is_signed ? "i" : "u", t.bits);
+    return "?";
+}
+
+static void Set(std::buffer::Buffer *b, string what, list<bool> *l)
+{
+    b->append_string(what);
+    for (usize i = 0; i < l->size; i++) {
+        if ((*l)[i]) b->append_string(std::Fmt(" {}", i));
+    }
+}
+
+// What ir's analysis says: the live functions, globals and externs, then per
+// function the type of each value and the width of each store.
+static void Analysis(std::buffer::Buffer *b, ir::Module *m)
+{
+    u32 n0 = (u32)m->types.size;
+    ir::Live l = ir::LiveItems(m);
+    Set(b, "live f", &l.funcs);
+    Set(b, " g", &l.globals);
+    Set(b, " x", &l.externs);
+    b->append_string("\n");
+    for (u32 fi = 0; fi < (u32)m->functions.size; fi++) {
+        ir::ValueTypes vt = ir::ValueTypesOf(m, fi);
+        b->append_string(std::Fmt("fn {}:", fi));
+        for (u32 id = 0; id < (u32)vt.locals.size; id++) {
+            if (vt.locals[id] != 0) b->append_string(std::Fmt(" {}={}", id, TypeName(m, vt.locals[id] - 1, n0)));
+        }
+        for (u32 p = 0; p < (u32)vt.params.size; p++)
+            b->append_string(std::Fmt(" {}={}", ir::PARAM_VAL_BASE + p, TypeName(m, vt.params[p], n0)));
+        b->append_string(" st");
+        ir::Function f = m->functions[fi];
+        for (usize bi = 0; bi < f.blocks.size; bi++) {
+            ir::Block blk = f.blocks[bi];
+            for (usize i = 0; i < blk.instrs.size; i++) {
+                ir::Instr in = blk.instrs[i];
+                if (in.op != ir::Op::Store && in.op != ir::Op::VolatileStore) continue;
+                u32 t = ir::StoreType(m, &vt, in.a);
+                b->append_string(t == 0 ? " -" : " " + TypeName(m, t - 1, n0));
+            }
+        }
+        b->append_string("\n");
+    }
+}
+
 // One line per type of `sir`: `index s<size> a<align>`, then by kind its
 // fields' offsets (`byte.bit.align`), how it is passed and returned under
 // System V and Microsoft x64, and a function type's parameters in order.
@@ -119,6 +174,7 @@ Bytes Facts(string sir)
         }
         b.append_string("\n");
     }
+    Analysis(&b, &m);
     out.size = b.size;
     out.data = b.take();
     return out;
