@@ -733,6 +733,24 @@ impl Reader {
     }
 }
 
+/// The type table of `.sir` bytes, in the file's order, and the pointer size
+/// it is for: the SIC compiler's checks compare what it computes per type
+/// (layouts, ABI classes) with sic-ir's, by index.
+pub fn types(data: &[u8]) -> R<(Vec<Type>, u32)> {
+    let top: Value = cbor2::from_slice(data).map_err(|e| format!("not CBOR: {}", e))?;
+    let Value::Tag(SELF_DESCRIBE, m) = top else { return Err("not a .sir file: no self-describe tag".into()) };
+    let Value::Map(map) = *m else { return Err("not a .sir file: no top-level map".into()) };
+    let get = |key: &str| map.iter().find(|(k, _)| text(k).ok() == Some(key)).map(|(_, v)| v)
+        .ok_or_else(|| format!("missing key `{}`", key));
+    let mut r = Reader { strings: Vec::new(), types: Vec::new() };
+    r.strings = a(get("strings")?)?.iter().map(|s| text(s).map(str::to_string)).collect::<R<_>>()?;
+    for t in a(get("types")?)? {
+        let t = r.type_entry(t)?;
+        r.types.push(t);
+    }
+    Ok((r.types, u32_(get("ptr_size")?)?))
+}
+
 /// Read `.sir` bytes written for `target`.
 pub fn read(data: &[u8], target: &Target) -> R<Module> {
     let top: Value = cbor2::from_slice(data).map_err(|e| format!("not CBOR: {}", e))?;
