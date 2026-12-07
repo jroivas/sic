@@ -20,6 +20,14 @@ the parts written so far in SIC (`SIC_PARTS`, `sic -print-parts`).
   half the time. franken's `SIC_SIR_ROUNDTRIP=sic` passes every compile's IR
   through them, and the objects are the same as without it.
 
+## 0.3.4 (unreleased)
+
+### Fixes
+
+- SIC folder modules: a function couldn't use a global or `const` of a file
+  after its own ("undefined name"); only types and functions were known
+  across files in any order. Now globals and constants are too.
+
 ## 0.3.3 (2026-12-07)
 
 Fixes the compiler written in SIC (0.4, `sic/`) ran into: folder modules whose
