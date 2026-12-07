@@ -76,6 +76,9 @@ pub struct Stages {
     /// The back ends: the first is the default, unless the build's back-end
     /// order (`SIC_BACKEND_ORDER`) says otherwise.
     pub backends: fn() -> Vec<Box<dyn Backend>>,
+    /// `SIC_SIR_ROUNDTRIP=sic`: a module's `.sir` bytes, read and written again
+    /// by SIC (franken's; `None` in siccomp's compiler), or what went wrong.
+    pub sir_roundtrip: Option<fn(&[u8]) -> std::result::Result<Vec<u8>, String>>,
     /// The stages above that run in SIC, by their letters in the compiler's
     /// identifier (see [`compiler_id`]): `l` lex, `p` parse, `i` lower, `o` the
     /// passes. The back end's is [`Backend::sic`].
@@ -91,6 +94,7 @@ impl Stages {
         lower: |lowerer, tu| lowerer.lower(tu),
         ir_passes: sic_opt::run_ir_passes,
         backends: rust_backends,
+        sir_roundtrip: None,
         sic: "",
     };
 }
@@ -1190,28 +1194,43 @@ fn sir_target() -> sic_sir::Target {
 /// What writes `.sir`: this compiler.
 fn sir_producer() -> String { format!("sic {}", env!("CARGO_PKG_VERSION")) }
 
-/// `SIC_SIR_ROUNDTRIP=rust`: pass the module through `.sir` (written, read back,
-/// written again: the two must be the same bytes) and go on with what was read,
-/// so a build shows that the format loses nothing (sic/design/sir.md).
+/// `SIC_SIR_ROUNDTRIP`: pass the module through `.sir` and go on with what was
+/// read, so a build shows that the format loses nothing (sic/design/sir.md).
+/// `rust`: written, read back and written again: the two must be the same bytes.
+/// `sic` (franken): written, then read and written again by SIC
+/// ([`Stages::sir_roundtrip`]), which must give the same bytes, read back.
 fn sir_roundtrip(m: &mut sic_ir::Module) -> Result<(), Box<dyn std::error::Error>> {
     let Ok(mode) = std::env::var("SIC_SIR_ROUNDTRIP") else { return Ok(()) };
-    match mode.as_str() {
-        "" => Ok(()),
-        "rust" => {
-            let (t, p) = (sir_target(), sir_producer());
-            let bytes = sic_sir::write(m, &t, &p);
-            let back = sic_sir::read(&bytes, &t).map_err(|e| format!("SIC_SIR_ROUNDTRIP: reading back: {}", e))?;
-            let again = sic_sir::write(&back, &t, &p);
-            if again != bytes {
-                let at = bytes.iter().zip(&again).position(|(a, b)| a != b).unwrap_or(bytes.len().min(again.len()));
-                return Err(format!("SIC_SIR_ROUNDTRIP: module `{}` written again differs at byte {} of {}",
-                    m.name, at, bytes.len()).into());
-            }
-            *m = back;
-            Ok(())
+    let sic = match (mode.as_str(), stages().sir_roundtrip) {
+        ("", _) => return Ok(()),
+        ("rust", _) => None,
+        ("sic", Some(f)) => Some(f),
+        (other, f) => {
+            let modes = if f.is_some() { "`rust` and `sic`" } else { "`rust`; franken has `sic` too" };
+            return Err(format!("SIC_SIR_ROUNDTRIP={}: unknown mode (this sic has {})", other, modes).into());
         }
-        other => Err(format!("SIC_SIR_ROUNDTRIP={}: unknown mode (this sic has `rust`)", other).into()),
+    };
+    let (t, p) = (sir_target(), sir_producer());
+    let bytes = sic_sir::write(m, &t, &p);
+    let (again, back) = match sic {
+        Some(sic) => {
+            let again = sic(&bytes).map_err(|e| format!("SIC_SIR_ROUNDTRIP: SIC: {}", e))?;
+            let back = sic_sir::read(&again, &t).map_err(|e| format!("SIC_SIR_ROUNDTRIP: reading SIC's: {}", e))?;
+            (again, back)
+        }
+        None => {
+            let back = sic_sir::read(&bytes, &t).map_err(|e| format!("SIC_SIR_ROUNDTRIP: reading back: {}", e))?;
+            (sic_sir::write(&back, &t, &p), back)
+        }
+    };
+    if again != bytes {
+        let at = bytes.iter().zip(&again).position(|(a, b)| a != b).unwrap_or(bytes.len().min(again.len()));
+        let byte = |b: &[u8]| b.get(at).map_or("none".to_string(), |x| format!("{:#04x}", x));
+        return Err(format!("SIC_SIR_ROUNDTRIP={}: module `{}` written again differs at byte {} of {} ({} then {}; {} bytes again)",
+            mode, m.name, at, bytes.len(), byte(&bytes), byte(&again), again.len()).into());
     }
+    *m = back;
+    Ok(())
 }
 
 /// An assembly source (`.s` = plain, `.S`/`.sx` = needs the C preprocessor, or
