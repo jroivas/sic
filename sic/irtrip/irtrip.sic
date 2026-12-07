@@ -1,0 +1,46 @@
+// The ir module's reader and writer for franken, through `sic --emit-crate`:
+// `SIC_SIR_ROUNDTRIP=sic` hands each module's `.sir` bytes (written by Rust)
+// to RoundTrip, which reads them with ir::ReadSir and writes them again with
+// ir::WriteSir; the driver compares the two (sic/design/sir.md, tests 3 and 4).
+// Structs with list fields don't cross --emit-crate, so the module stays here
+// and only bytes go across.
+module irtrip;
+
+import std;
+import ir;
+
+// What RoundTrip wrote: `size` bytes at `data`, or the reader's or writer's
+// error (and no bytes).
+struct Bytes {
+    usize size;
+    u8 *data;
+    string error;
+}
+
+// `sir` read and written again, with the producer it names.
+Bytes RoundTrip(string sir)
+{
+    Bytes b;
+    ir::Module m;
+    string err = ir::ReadSir((u8 *)sir.data, sir.size, &m);
+    if (err != "") {
+        b.error = err;
+        return b;
+    }
+    std::buffer::Buffer out;
+    if (!ir::WriteSir(&m, m.producer, &out)) {
+        b.error = "out of memory";
+        return b;
+    }
+    b.size = out.size;
+    b.data = out.take();
+    return b;
+}
+
+// Frees what RoundTrip allocated.
+void Free(Bytes *b)
+{
+    if (b->data != NULL) del b->data;
+    b->data = NULL;
+    b->size = 0;
+}

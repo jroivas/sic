@@ -124,4 +124,7 @@ sic/design/sir.md, after the optimizer:
   through the format, after lowering and after the optimizer: written, read
   back and written again (the two must be the same bytes), and compiled from
   what was read. A build with it gives the same objects as without; it shows
-  the format loses nothing.
+  the format loses nothing. franken (`sic/build.sh`'s compiler) also has
+  `SIC_SIR_ROUNDTRIP=sic`: the bytes Rust wrote are read and written again by
+  the SIC reader and writer (`sic/ir`), which must give the same bytes, and
+  the compile goes on with what Rust reads back from them.

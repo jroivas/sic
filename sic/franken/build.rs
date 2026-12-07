@@ -3,13 +3,18 @@
 //! `sic/<part>/lib<part>.a` and its bindings `sic/<part>/rust/src/bindings.rs`,
 //! included as `SIC_<PART>_BINDINGS`. A part that is not built is left out, and
 //! its Rust stage runs. Parts use std, so with any part libstd (the sysroot's,
-//! which ./build.sh installed) is linked too. (The sicpp module comes in through
-//! the sic crate.)
+//! which ./build.sh installed) is linked too, after the libraries in sic/ that
+//! parts import (LIBS). (The sicpp module comes in through the sic crate.)
 
 use std::path::Path;
 
-/// The parts there are, as sic/<name>/ folders; parts.rs lists the stages they give.
-const PARTS: &[&str] = &["lexer"];
+/// The parts there are, as sic/<name>/ folders; parts.rs lists the stages they
+/// give. irtrip is no stage: it is `SIC_SIR_ROUNDTRIP=sic`.
+const PARTS: &[&str] = &["lexer", "irtrip"];
+
+/// The libraries the parts import, as sic/build.sh's LIBS, in link order (a
+/// library before the ones it imports).
+const LIBS: &[&str] = &["ir", "cbor"];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -32,6 +37,12 @@ fn main() {
         any = true;
     }
     if any {
+        for lib in LIBS {
+            let dir = sic_dir.join(lib);
+            println!("cargo:rerun-if-changed={}", dir.join(format!("lib{}.a", lib)).display());
+            println!("cargo:rustc-link-search=native={}", dir.display());
+            println!("cargo:rustc-link-lib=static={}", lib);
+        }
         println!("cargo:rustc-link-search=native={}", std_dir.display());
         println!("cargo:rustc-link-lib=static=std");
         println!("cargo:rustc-link-lib=m");

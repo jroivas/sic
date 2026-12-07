@@ -183,8 +183,13 @@ keeps enabling it in 0.4.x a small step:
      (sic/design/ir.md). The SIC reader and writer give Rust's bytes for
      every compile test at `-O0 -g` and `-O2`, the SQLite amalgamation, the
      SIC modules and sic-sir's every-variant module
-     (`sic/tests/ir/roundtrip.sh`). Still to do: `SIC_SIR_ROUNDTRIP=sic` in
-     franken (sir.md's tests 3 and 4 through the driver).
+     (`sic/tests/ir/roundtrip.sh`).
+   - **Done (2026-12-07):** `SIC_SIR_ROUNDTRIP=sic` in franken (the part
+     `sic/irtrip`, the driver's `Stages::sir_roundtrip`): sir.md's tests 3
+     and 4 pass. The compile tests at `-O0`, `-O2` and `-Os`, c-testsuite,
+     the module tests, re and the ABI tests pass on both back ends, and the
+     SQLite amalgamation gives the same object with it as without (`-O0 -g`
+     and `-O2`, both back ends).
 3. **LLVM back end** over LLVM-C, diffed by the LLVM IR text it prints against
    sic-llvm's.
 4. **Optimizer passes**, one at a time: IR in, IR out, diffed.
@@ -219,6 +224,8 @@ sic/
   check.sh         check.sh's release suites with the franken compiler
   target/          franken's build: target/release/sic (+ cargo-sic)
   lexer/           module `lexer`: lexer.sic, tests/
+  irtrip/          module `irtrip`: `ir`'s reader and writer for franken
+                   (SIC_SIR_ROUNDTRIP=sic), bytes in and out
   cbor/            module `cbor`: CBOR encoder and decoder, no IR (step 2)
   ir/              module `ir`: the IR's types, ReadSir and WriteSir (step 2)
   llvm/  opt/  parser/  lower/  driver/  ...

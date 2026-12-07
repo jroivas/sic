@@ -45,8 +45,9 @@ for lib in "${LIBS[@]}"; do
     "$BOOT" -O2 -g --emit-module "$ROOT/sic/$lib"
 done
 
-# The parts, in sic/<part>/ (franken/build.rs and src/parts.rs list them too).
-PARTS=(lexer)
+# The parts, in sic/<part>/ (franken/build.rs and src/parts.rs list them too;
+# irtrip is no stage but SIC_SIR_ROUNDTRIP=sic).
+PARTS=(lexer irtrip)
 for part in "${PARTS[@]}"; do
     echo ">> building part $part"
     "$BOOT" -O2 -g --emit-crate "$ROOT/sic/$part"

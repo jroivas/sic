@@ -77,6 +77,9 @@ pub fn stages(active: &[&str]) -> sic::Stages {
     let mut stages = sic::Stages::RUST;
     #[cfg(sic_lexer)]
     if active.contains(&"lexer") { stages.lex = crate::lexer::lex; }
+    // Not a stage: used when SIC_SIR_ROUNDTRIP=sic asks for it.
+    #[cfg(sic_irtrip)]
+    { stages.sir_roundtrip = Some(crate::irtrip::round_trip); }
     let letters: String = PARTS.iter()
         .filter(|p| p.letter != 'b' && active.contains(&p.name)).map(|p| p.letter).collect();
     stages.sic = Box::leak(letters.into_boxed_str());

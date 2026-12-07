@@ -191,10 +191,12 @@ struct Module {
   numbers strings and types by first use in sir.md's walk order, which is not
   the in-memory order, encodes each top-level value with a `cbor::Writer`, and
   writes the keys in bytewise order.
-- **For franken, across `--emit-crate`:** `RoundTrip(data, size)` reads and
-  writes again, returning the bytes and an error, as the lexer returns
-  `Tokens`. Structs with list fields don't cross `--emit-crate` (PLAN.md), and
-  bytes do. `SIC_SIR_ROUNDTRIP=sic` calls it at the two boundaries.
+- **For franken, across `--emit-crate`:** the part `sic/irtrip` has
+  `RoundTrip(string sir)`, which reads and writes again, returning the bytes
+  or an error in a `Bytes`, as the lexer returns `Tokens`. Structs with list
+  fields don't cross `--emit-crate` (PLAN.md), and bytes do.
+  `SIC_SIR_ROUNDTRIP=sic` calls it at the two boundaries, through the
+  driver's `Stages::sir_roundtrip`.
 
 ## Alternatives
 

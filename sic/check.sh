@@ -2,8 +2,10 @@
 # Checks the franken compiler (sic/target/release/sic, built by
 # sic/build.sh) with check.sh's release suites, once per back end it has: the ABI
 # against GCC, the module tests, the re module, and the compile tests at every
-# -O. With the SIC lexer built, the lexer comparison runs too. SIC_PARTS, when
-# set, picks the stages under test (default: franken's default set).
+# -O, and at -O2 once more with SIC_SIR_ROUNDTRIP=sic (the IR through the SIC
+# .sir reader and writer). With the SIC lexer built, the lexer comparison runs
+# too. SIC_PARTS, when set, picks the stages under test (default: franken's
+# default set).
 #
 # Usage: sic/check.sh          (bails out at the first failure; logs kept then)
 set -uo pipefail
@@ -50,6 +52,8 @@ for be in $("$SIC" -print-backends); do
         step "compiletest ($be, $opt)" env SIC="$SIC" SIC_BACKEND="$be" CFLAGS="$opt" FAILFAST=1 \
             ./compiletest_rust.sh "$LOGDIR/ct_$be$opt"
     done
+    step "compiletest ($be, -O2, SIC_SIR_ROUNDTRIP=sic)" env SIC="$SIC" SIC_BACKEND="$be" CFLAGS=-O2 \
+        SIC_SIR_ROUNDTRIP=sic FAILFAST=1 ./compiletest_rust.sh "$LOGDIR/ct_${be}_sir"
 done
 
 rm -rf "$LOGDIR"

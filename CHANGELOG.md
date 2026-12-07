@@ -17,7 +17,8 @@ the parts written so far in SIC (`SIC_PARTS`, `sic -print-parts`).
 - The IR in SIC (`sic/ir`, [sic/design/ir.md](sic/design/ir.md)) and CBOR
   (`sic/cbor`): `.sir` read and written by SIC gives the same bytes as Rust's
   sic-sir on every compile test and the SQLite amalgamation, in less than
-  half the time.
+  half the time. franken's `SIC_SIR_ROUNDTRIP=sic` passes every compile's IR
+  through them, and the objects are the same as without it.
 
 ## 0.3.3 (2026-12-07)
 
