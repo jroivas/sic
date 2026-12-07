@@ -2068,6 +2068,20 @@ impl<'m> FuncCtx<'m> {
         }
     }
 
+    /// [`lookup`](Self::lookup) for the callee of a call `name(…)`: a function
+    /// of that name before an enum variant (an enum constant can't be called).
+    /// A SIC unit sees the variants of the enums it imports bare, so `Map`, a
+    /// variant of an imported `cbor::Major`, hid the unit's own `Map()`.
+    pub fn lookup_callee(&self, name: &str) -> Option<LookupResult<'_>> {
+        match self.lookup(name) {
+            Some(LookupResult::EnumConst(v)) => match self.lowerer.module.func_ref_by_name(name) {
+                Some(fref) => Some(LookupResult::Func(fref)),
+                None => Some(LookupResult::EnumConst(v)),
+            },
+            other => other,
+        }
+    }
+
     pub fn lookup(&self, name: &str) -> Option<LookupResult<'_>> {
         if let Some((_, v)) = self.unroll_consts.iter().rev().find(|(n, _)| n == name) {
             return Some(LookupResult::EnumConst(*v));
