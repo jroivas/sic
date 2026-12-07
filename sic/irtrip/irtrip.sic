@@ -80,6 +80,7 @@ static string TypeName(ir::Module *m, u32 ty, u32 n0)
     if (t.kind == ir::TypeKind::Bool) return "bool";
     if (t.kind == ir::TypeKind::Void) return "void";
     if (t.kind == ir::TypeKind::Float64) return "f64";
+    if (t.kind == ir::TypeKind::Float80) return "f80";
     if (t.kind == ir::TypeKind::Int) return std::Fmt("{}{}", t.is_signed ? "i" : "u", t.bits);
     return "?";
 }

@@ -50,12 +50,12 @@ struct Type {
 
 enum ValKind { None, Local, Global, Func, Extern,
                Int, UInt, Float, Bool, Null, Undef, Zeroinit, GlobalAddr,
-               Bytes, Aggregate };
+               Bytes, Aggregate, F80 };
 
 // Local: `id` is the value id; Global and GlobalAddr: the global's index;
 // Func and Extern: the index in functions or externs; Int, UInt, Float (its
-// f64's bits) and Bool: `bits`; Bytes and Aggregate: `id` indexes
-// Module.consts. None is an absent operand. A global's initializer is a Val
+// f64's bits) and Bool: `bits`; Bytes, Aggregate and F80 (a long double's
+// 10-byte x87 image): `id` indexes Module.consts. None is an absent operand. A global's initializer is a Val
 // of a constant kind.
 struct Val { ValKind kind; u32 id; u64 bits; };
 

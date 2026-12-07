@@ -275,8 +275,13 @@ A `Constant` is an array:
 | 7 | `Zeroinit` | |
 | 8 | `GlobalAddr` | global index uint |
 | 9 | `Aggregate` | bytes, relocs [[offset uint, target]] |
+| 10 | `F80` | bytes: a `long double`'s 10-byte x87 image (0.3.4) |
 
 A relocation target is [0, global index uint, addend int] or [1, funcref uint].
+
+`F80` came in 0.3.4, with `long double` computed in x87 precision on LLVM
+(sic/design/f80.md). An older reader refuses a file with one ("unknown
+constant tag 10"), as for any unknown tag; the version stays 1.
 
 ### Instructions
 

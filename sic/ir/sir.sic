@@ -254,7 +254,7 @@ private struct SirReader {
     {
         u64 n = self->r.array();
         Val v;
-        u8 t = self->tag(10, "constant");
+        u8 t = self->tag(11, "constant");
         u64 want = 2;
         if (t == 0) {
             v.kind = ValKind::Int;
@@ -281,6 +281,15 @@ private struct SirReader {
         } else if (t == 8) {
             v.kind = ValKind::GlobalAddr;
             v.id = self->u32v();
+        } else if (t == 10) {
+            v.kind = ValKind::F80;
+            v.id = (u32)self->m->consts.size;
+            Const c;
+            c.bytes = self->r.bytes().dup;
+            c.relocs.first = (u32)self->m->relocs.size;
+            if (self->ok() && c.bytes.size != 10)
+                self->fail("an f80 constant is not 10 bytes");
+            self->m->consts.add(c);
         } else if (t == 9) {
             want = 3;
             v.kind = ValKind::Aggregate;
@@ -1082,6 +1091,9 @@ private struct SirWriter {
         } else if (k == ValKind::Bytes) {
             string b = self->m->consts[v.id].bytes;
             w->array(2); w->uint(6); w->bytes((u8 *)b.ptr, b.size);
+        } else if (k == ValKind::F80) {
+            string b = self->m->consts[v.id].bytes;
+            w->array(2); w->uint(10); w->bytes((u8 *)b.ptr, b.size);
         } else if (k == ValKind::Zeroinit) {
             w->array(1); w->uint(7);
         } else if (k == ValKind::GlobalAddr) {

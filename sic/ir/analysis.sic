@@ -263,6 +263,10 @@ u32 StoreType(Module *m, ValueTypes *vt, Val v)
         t.kind = TypeKind::Float64;
         return m->type(&t) + 1;
     }
+    if (k == ValKind::F80) {
+        t.kind = TypeKind::Float80;
+        return m->type(&t) + 1;
+    }
     if (k == ValKind::Bool) {
         t.kind = TypeKind::Bool;
         return m->type(&t) + 1;

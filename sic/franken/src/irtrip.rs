@@ -120,6 +120,7 @@ fn type_name(types: &[Type], t: &Type) -> String {
         Type::Bool => "bool".into(),
         Type::Void => "void".into(),
         Type::Float64 => "f64".into(),
+        Type::Float80 => "f80".into(),
         Type::Int { bits, signed } => format!("{}{}", if *signed { "i" } else { "u" }, bits),
         _ => "?".into(),
     }
