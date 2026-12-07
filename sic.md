@@ -251,9 +251,11 @@ For float:
 - 128 bits: f128
 
 Note: `f80` is C's `long double`: stored in the x87 80-bit format (16 bytes,
-ABI-compatible with C), but computed with `f64` precision. `f128` currently maps to
-the same type (not IEEE binary128). C's `long double` is deprecated for that reason
-(opt-in warning `-Wlong-double`).
+ABI-compatible with C). The LLVM back end computes it in x87 precision, as GCC
+does; the Cranelift back end only with `f64` precision. Its constants are exact on
+both. `f128` currently maps to the same type (not IEEE binary128). C's `long double`
+is deprecated, as its precision depends on the back end (opt-in warning
+`-Wlong-double`).
 
 `fixed` holds an **exact** rational number (a reduced numerator/denominator pair of
 arbitrary precision), so its arithmetic never rounds: `(1 / 3) * 3 == 1`, and ten

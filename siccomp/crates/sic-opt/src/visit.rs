@@ -115,7 +115,7 @@ pub fn walk_expr<V: MutVisitor>(v: &mut V, e: &mut Expr) {
     match &mut e.kind {
         // Leaves.
         ExprKind::IntLit(..) | ExprKind::UIntLit(..) | ExprKind::BoolLit(_)
-        | ExprKind::BigIntLit(_) | ExprKind::DecimalLit(_) | ExprKind::FloatLit(_)
+        | ExprKind::BigIntLit(_) | ExprKind::DecimalLit(_) | ExprKind::FloatLit(_) | ExprKind::F80Lit(_)
         | ExprKind::StringLit(_) | ExprKind::WideStringLit(..) | ExprKind::CharLit(_) | ExprKind::Ident(_)
         | ExprKind::Nullptr | ExprKind::LabelAddr(_) | ExprKind::EnumVariant { .. } | ExprKind::TypeIdOf(_)
         | ExprKind::SizeofType(_) | ExprKind::AlignofType(_)

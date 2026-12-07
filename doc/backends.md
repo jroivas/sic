@@ -40,8 +40,11 @@ Differences from Cranelift:
   to 512 bytes takes a fixed stack slot, a larger one `calloc`, and `alloca` is
   `malloc`ed and never freed.
 - `setjmp` with a `volatile` local is correct at `-O2`; Cranelift's is not.
-- `long double` is a real `x86_fp80` at memory and calls, but arithmetic is still
-  sic's `double`, as the IR computes in `double`.
+- `long double` computes in x87 80-bit precision, as GCC's: the same results. On
+  Cranelift, which has no 80-bit type, it is a real `x86_fp80` in memory and at
+  calls, but its arithmetic is `double`, so the last digits can differ. Constants are
+  exact on both (literals, and constant arithmetic in initializers, computed as x87
+  does). A Cranelift version through x87 helpers is sketched in sic/design/f80.md.
 - A NaN computed from constants may have the other sign (IEEE leaves it open): the
   tests with a `.skip-llvm` marker pin x86's at `-O1` and above.
 - Non-PIC code reaches every symbol directly (no GOT), and a hidden symbol is

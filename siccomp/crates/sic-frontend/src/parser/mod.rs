@@ -4097,11 +4097,11 @@ impl Parser {
                     let lit = Expr::new(ExprKind::FloatLit((v as f32) as f64), sp.clone());
                     return Ok(Expr::new(ExprKind::Cast { ty: QualType::new(AstType::Float), expr: Box::new(lit) }, sp));
                 }
-                // `1.5L` is a `long double` constant (its value is still parsed at
-                // double precision: sic computes `long double` as a double).
+                // `1.5L` is a `long double` constant, kept exactly (the LLVM back
+                // end computes `long double` in x87 precision).
                 if matches!(&text[body.len()..], "l" | "L") {
-                    let lit = Expr::new(ExprKind::FloatLit(v), sp.clone());
-                    return Ok(Expr::new(ExprKind::Cast { ty: QualType::new(AstType::LongDouble), expr: Box::new(lit) }, sp));
+                    let x = sic_ir::f80::parse(body).unwrap_or_else(|| sic_ir::f80::from_f64(v));
+                    return Ok(Expr::new(ExprKind::F80Lit(x), sp));
                 }
                 Ok(Expr::new(ExprKind::FloatLit(v), sp))
             }

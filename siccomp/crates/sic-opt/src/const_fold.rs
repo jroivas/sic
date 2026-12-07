@@ -99,6 +99,10 @@ impl ConstFold {
                         UnOpKind::Not => self.set(e, ExprKind::IntLit(i64::from(v == 0), false)),
                         _ => {}
                     }
+                } else if let (ExprKind::F80Lit(x), UnOpKind::Neg) = (&inner.kind, op) {
+                    let mut x = *x;
+                    x[9] ^= 0x80;
+                    self.set(e, ExprKind::F80Lit(x));
                 } else if let ExprKind::FloatLit(v) = inner.kind {
                     match op {
                         UnOpKind::Neg => self.set(e, ExprKind::FloatLit(-v)),

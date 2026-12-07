@@ -627,6 +627,7 @@ impl<'m> FuncCtx<'m> {
             // Any conversion to int happens later at a use site via `coerce`.
             ExprKind::BoolLit(b) => Ok(Val::Const(Constant::Bool(*b))),
             ExprKind::FloatLit(v) => Ok(Val::Const(Constant::Float(*v))),
+            ExprKind::F80Lit(x) => Ok(Val::Const(Constant::F80(*x))),
             // A plain decimal literal in a non-fixed context is a `double` — parse
             // its exact text to f64. (A `fixed` binding intercepts it earlier and
             // never goes through this float path.)
@@ -9543,7 +9544,7 @@ pub(crate) fn ternary_array_result(tty: &Type, ety: &Type) -> Option<Type> {
 fn side_effect_free(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Ident(_) | ExprKind::IntLit(..) | ExprKind::UIntLit(..) | ExprKind::CharLit(_)
-        | ExprKind::StringLit(_) | ExprKind::BoolLit(_) | ExprKind::FloatLit(_)
+        | ExprKind::StringLit(_) | ExprKind::BoolLit(_) | ExprKind::FloatLit(_) | ExprKind::F80Lit(_)
         | ExprKind::DecimalLit(_) | ExprKind::EnumVariant { .. } => true,
         ExprKind::Field { base, .. } | ExprKind::Arrow { base, .. } => side_effect_free(base),
         ExprKind::Cast { expr, .. } => side_effect_free(expr),

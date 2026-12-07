@@ -32,7 +32,7 @@ fn every_variant() -> Module {
         linkage: Linkage::Weak, constant: true, align: Some(64), thread_local: true });
     for (i, c) in [Constant::Int(-5), Constant::UInt(u64::MAX), Constant::Float(-0.0), Constant::Float(f64::from_bits(0x7ff8_0000_dead_beef)),
         Constant::Bool(true), Constant::Null, Constant::Undef, Constant::Bytes(b"hi\0".to_vec()), Constant::Zeroinit,
-        Constant::GlobalAddr(g)].into_iter().enumerate() {
+        Constant::GlobalAddr(g), Constant::F80(sic_ir::f80::parse("0.1L").unwrap())].into_iter().enumerate() {
         m.add_global(Global { name: format!("c{}", i), ty: Type::i64(), init: Some(c), linkage: Linkage::Internal,
             constant: false, align: None, thread_local: false });
     }

@@ -356,6 +356,9 @@ fn compile(ir_module: &sic_ir::Module, cfg: &BackendOptions) -> Result<Vec<u8>, 
                 };
                 desc.define(bytes.into_boxed_slice());
             }
+            Some(sic_ir::Constant::F80(x)) => {
+                desc.define(sic_ir::f80::image(x)[..size.min(16)].to_vec().into_boxed_slice());
+            }
             Some(sic_ir::Constant::Aggregate { bytes, relocs }) => {
                 // Aggregate (struct/array) initializer: raw bytes carrying
                 // load-time pointer relocations for embedded function/global

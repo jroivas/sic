@@ -1,0 +1,1 @@
+x87 precision is the LLVM back end's; Cranelift computes long double as a double

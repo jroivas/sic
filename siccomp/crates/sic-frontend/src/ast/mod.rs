@@ -605,6 +605,9 @@ pub enum ExprKind {
     /// and the expression yields `1` (else `0`).
     Guard { kind: GuardKind, body: Vec<Stmt> },
     FloatLit(f64),
+    /// A `long double` literal (`0.1L`), exactly: its x87 image, of type
+    /// `long double`.
+    F80Lit(sic_ir::f80::F80),
     StringLit(String),
     /// A wide string literal: its code units (no terminator) and the prefix,
     /// `'L'` (wchar_t = int), `'u'` (char16_t) or `'U'` (char32_t).

@@ -1911,7 +1911,7 @@ impl<'m> FuncCtx<'m> {
         use crate::ast::{ExprKind, AstType, BinOpKind::*};
         match &e.kind {
             ExprKind::IntLit(..) | ExprKind::UIntLit(..) | ExprKind::CharLit(..)
-            | ExprKind::BoolLit(..) | ExprKind::FloatLit(..) | ExprKind::DecimalLit(..) => true,
+            | ExprKind::BoolLit(..) | ExprKind::FloatLit(..) | ExprKind::F80Lit(..) | ExprKind::DecimalLit(..) => true,
             ExprKind::Ident(id) => {
                 if self.strict_const_owner(id).is_some() { return false; }
                 if self.enum_locals.contains_key(id) || self.bitfield_locals.contains_key(id) { return false; }
@@ -7514,6 +7514,7 @@ impl<'m> FuncCtx<'m> {
                     Type::Int { bits: 64, signed: false }
                 },
                 Constant::Float(_) => Type::Float64,
+                Constant::F80(_) => Type::Float80,
                 Constant::Bool(_) => Type::Bool,
                 Constant::Null => Type::void_ptr(),
                 _ => Type::Void,

@@ -19,8 +19,8 @@ impl<'ctx> Cx<'ctx, '_> {
         self.ctx.custom_width_int_type(std::num::NonZero::new(bits).expect("integer width")).expect("integer width")
     }
 
-    /// The type of a value of IR type `t`. An aggregate flows as a pointer, and a
-    /// `long double` as a `double`: `x86_fp80` is only in memory and at calls.
+    /// The type of a value of IR type `t`. An aggregate flows as a pointer; a
+    /// `long double` is an `x86_fp80`, computed in x87 precision as GCC's.
     pub fn value_type(&self, t: &Type) -> BasicTypeEnum<'ctx> {
         match t {
             Type::Void => self.ctx.i32_type().into(),
@@ -33,7 +33,8 @@ impl<'ctx> Cx<'ctx, '_> {
                 _ => self.ctx.i64_type().into(),
             },
             Type::Float32 => self.ctx.f32_type().into(),
-            Type::Float64 | Type::Float80 => self.ctx.f64_type().into(),
+            Type::Float64 => self.ctx.f64_type().into(),
+            Type::Float80 => self.ctx.x86_f80_type().into(),
             Type::Pointer(_) | Type::Function(_) | Type::Array { .. } | Type::Struct(_) | Type::Union(_) => self.ptr(),
         }
     }

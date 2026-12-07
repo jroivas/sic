@@ -80,9 +80,12 @@ As in GCC, nothing is reported from system headers.
 `long double` is deprecated. It is ABI-compatible with C: values are kept in the
 x87 80-bit format in memory (16-byte, 16-aligned slots), passed on the stack, read
 by `va_arg` and returned in `st(0)` exactly as gcc does, so structs, pointers,
-`printf("%Lf")`, `strtold` and the `*l` libm functions all interoperate. sic's own
-arithmetic on it, however, has only `double` (64-bit) precision, so results can
-differ from gcc in the last digits. To find uses, enable `-Wlong-double` (off by
+`printf("%Lf")`, `strtold` and the `*l` libm functions all interoperate. With the
+LLVM back end, sic computes it in x87 precision, as gcc does, with the same
+results. With the Cranelift back end, its arithmetic has only `double` (64-bit)
+precision, so results can differ from gcc in the last digits; its constants (`0.1L`,
+`static long double x = 1.0L / 3;`) are exact with both. To find uses, enable
+`-Wlong-double` (off by
 default and not part of `-Wall`/`-Wextra`, since library headers such as glib's
 declare `long double`).
 Use `double`, or `fixed`/`bigint` for more precision.

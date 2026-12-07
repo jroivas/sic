@@ -68,11 +68,12 @@ fn f80_temp(b: &mut FunctionBuilder<'_>, ptr_ty: cir::Type) -> cir::Value {
 }
 
 fn is_f80(vty: &HashMap<u32, Type>, v: &Val) -> bool {
-    matches!(v, Val::Local(id) if vty.get(&id.0) == Some(&Type::Float80))
+    matches!(v, Val::Const(Constant::F80(_)))
+        || matches!(v, Val::Local(id) if vty.get(&id.0) == Some(&Type::Float80))
 }
 
-/// A store writes a `long double` when the value is one, or when a float
-/// constant goes through a `long double *`.
+/// A store writes a `long double` when the value is one (a `long double`
+/// constant too), or when a float constant goes through a `long double *`.
 fn is_f80_store(vty: &HashMap<u32, Type>, val: &Val, ptr: &Val) -> bool {
     if is_f80(vty, val) { return true; }
     let to_f80 = matches!(ptr, Val::Local(id)
@@ -1454,6 +1455,8 @@ fn emit_const(c: &Constant, hint: cir::Type, builder: &mut FunctionBuilder<'_>, 
             if hint == ct::F32 { builder.ins().f32const(*v as f32) }
             else { builder.ins().f64const(*v) }
         }
+        // Cranelift computes `long double` as a double (doc/backends.md).
+        Constant::F80(x) => builder.ins().f64const(sic_ir::f80::to_f64(x)),
         Constant::Bool(b) => builder.ins().iconst(ct::I8, if *b { 1 } else { 0 }),
         Constant::Null | Constant::Undef | Constant::Zeroinit if hint == ct::I128 => {
             let lo = builder.ins().iconst(ct::I64, 0);

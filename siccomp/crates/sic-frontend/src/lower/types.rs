@@ -1736,6 +1736,7 @@ pub(crate) fn typeof_expr_type(e: &Expr, named: &HashMap<String, Type>, ptr_size
         ExprKind::IntLit(_, is64) => if *is64 { Type::i64() } else { Type::i32() },
         ExprKind::UIntLit(_, is64) => if *is64 { Type::Int { bits: 64, signed: false } } else { Type::u32() },
         ExprKind::FloatLit(_) => Type::Float64,
+        ExprKind::F80Lit(_) => Type::Float80,
         ExprKind::StringLit(_) => Type::char_ptr(),
         ExprKind::Cast { ty, .. } => lower_type(ty, named, ptr_size).ok()?,
         ExprKind::SizeofType(_) | ExprKind::SizeofExpr(_)

@@ -57,6 +57,7 @@ impl fmt::Display for Constant {
             Constant::Int(v) => write!(f, "{}", v),
             Constant::UInt(v) => write!(f, "{}", v),
             Constant::Float(v) => write!(f, "{:.6}", v),
+            Constant::F80(x) => write!(f, "{:.6}L", crate::f80::to_f64(x)),
             Constant::Bool(b) => write!(f, "{}", b),
             Constant::Null => write!(f, "null"),
             Constant::Undef => write!(f, "undef"),

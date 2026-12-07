@@ -54,6 +54,7 @@ pub fn store_type(types: &HashMap<u32, Type>, val: &Val) -> Option<Type> {
             Constant::Int(v) => int_fit(*v >= i32::MIN as i64 && *v <= u32::MAX as i64),
             Constant::UInt(v) => int_fit(*v <= u32::MAX as u64),
             Constant::Float(_) => Type::Float64,
+            Constant::F80(_) => Type::Float80,
             Constant::Bool(_) => Type::Bool,
             Constant::Null => Type::void_ptr(),
             Constant::Undef | Constant::Zeroinit => Type::i32(),
