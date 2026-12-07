@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.4 (unreleased)
+
+### Fixes
+
+- SIC folder modules: a function couldn't use a global or `const` of a file
+  after its own ("undefined name"); only types and functions were known
+  across files in any order. Now globals and constants are too.
+
 ## 0.3.3 (2026-12-07)
 
 Fixes the compiler written in SIC (0.4, `sic/`) ran into: folder modules whose
