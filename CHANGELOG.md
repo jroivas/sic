@@ -2,6 +2,15 @@
 
 ## 0.3.4 (unreleased)
 
+### Changes
+
+- `long double` computes in x87 80-bit precision on the LLVM back end, as GCC
+  does: the same results (`1.0L / 3` prints `0.33333333333333333334`, not
+  `…31483`). Its constants are exact on both back ends: literals (`0.1L`), and
+  constant arithmetic in initializers, computed as x87 arithmetic. The Cranelift
+  back end still computes it as a `double` (doc/backends.md). `.sir` has a new
+  constant, `F80`, which an older sic refuses.
+
 ### Fixes
 
 - SIC folder modules: a function couldn't use a global or `const` of a file
