@@ -218,6 +218,11 @@ covers before the next.
 
 1. **sic/ir helpers:** layout, ABI, analysis, f80, asm helpers, plus their
    tests.
+   **Done (2026-12-07):** `layout.sic`, `abi.sic`, `analysis.sic`,
+   `f80.sic`, `asm_helpers.sic`. `SIC_SIR_ROUNDTRIP=sic` also compares
+   each type's size, alignment, offsets and ABI classes, the live sets,
+   value types and store widths with sic-ir's; they are equal on every
+   suite and SQLite.
 2. **`llvmc.sic` and `headers.sh`.**
 3. **The plumbing:**
    - franken's `SicLlvm`, `Options` and `Object`;
