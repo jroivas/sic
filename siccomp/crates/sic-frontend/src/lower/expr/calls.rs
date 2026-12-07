@@ -346,7 +346,7 @@ impl<'m> FuncCtx<'m> {
         // owning enum unless a real function/variable of that name shadows it.
         if let ExprKind::Ident(name) = &func_expr.kind {
             if self.is_sic() && self.lowerer.variant_enum.contains_key(name)
-                && !matches!(self.lookup(name),
+                && !matches!(self.lookup_callee(name),
                     Some(LookupResult::Func(_)) | Some(LookupResult::Local(..)) | Some(LookupResult::Global(..)))
             {
                 let en = self.bare_variant_enum(name).unwrap();
@@ -1311,7 +1311,7 @@ impl<'m> FuncCtx<'m> {
         let fref = if let Some(fr) = module_fref { fr } else {
         match &func_expr.kind {
             ExprKind::Ident(name) => {
-                match self.lookup(name) {
+                match self.lookup_callee(name) {
                     Some(LookupResult::Func(fr)) => fr,
                     Some(LookupResult::Local(..)) | Some(LookupResult::Global(..)) => {
                         // local/global function pointer variable: fall through to indirect call
@@ -1613,7 +1613,7 @@ impl<'m> FuncCtx<'m> {
             }
         }
         match &func_expr.kind {
-            ExprKind::Ident(name) => match self.lookup(name) {
+            ExprKind::Ident(name) => match self.lookup_callee(name) {
                 Some(LookupResult::Func(fr)) => {
                     let sig = self.lowerer.module.func_sig(fr);
                     let mut ps = sig.params.clone();
