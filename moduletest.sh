@@ -231,6 +231,19 @@ printf 'module fmoddup;\nint F() { return 1; }\n' > fmoddup/a.sic
 printf 'module fmoddup;\nint F() { return 2; }\n' > fmoddup/b.sic
 "$SIC" --emit-module fmoddup 2>err && bad "folder-module-redefinition" "compiled" \
     || { grep -q "redefinition of 'F'" err && ok "folder-module-redefinition" || bad "folder-module-redefinition" "wrong error: $(cat err)"; }
+# A function sees the globals and constants of a file after its own (they
+# were declared in file order, so only an earlier file's were known).
+mkdir -p fmodorder
+printf 'module fmodorder;\nint H() { g++; return g + (int)K; }\n' > fmodorder/a.sic
+printf 'module fmodorder;\nint g = 3;\nconst u32 K = 40;\n' > fmodorder/b.sic
+if "$SIC" --emit-module fmodorder 2>err; then
+    got=
+    printf 'import fmodorder;\nint main() { return fmodorder::H(); }\n' > usefmodorder.sic
+    "$SIC" usefmodorder.sic -Ifmodorder -o usefmodorder 2>err && { ./usefmodorder; got=$?; }
+    [ "${got:-0}" -eq 44 ] && ok "folder-module-later-globals" || bad "folder-module-later-globals" "expected 44, got ${got:-} $(cat err)"
+else
+    bad "folder-module-later-globals" "emit failed: $(cat err)"
+fi
 
 # A namespace's statics are their file's too, by a bare name inside the
 # namespace or a qualified one.
