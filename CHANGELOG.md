@@ -19,7 +19,11 @@ the parts written so far in SIC (`SIC_PARTS`, `sic -print-parts`).
   sic-sir on every compile test and the SQLite amalgamation, in less than
   half the time.
 
-## 0.3.3 (unreleased)
+## 0.3.3 (2026-12-07)
+
+Fixes the compiler written in SIC (0.4, `sic/`) ran into: folder modules whose
+files share their types and keep their statics, as C files do, and calls that
+ran twice or reached the wrong name.
 
 ### Fixes
 
