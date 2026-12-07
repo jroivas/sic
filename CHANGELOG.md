@@ -13,6 +13,9 @@
 - A function defined twice, or a global initialized twice, in one unit (C or
   SIC) is an error, "redefinition of", as with GCC. The later function, or
   the first initializer, was silently used.
+- SIC: a call `f(…)` reached no function `f` when an enum variant had the
+  same name, such as one of an imported module's enums ("unknown function").
+  A call now goes to the function; as a value the name is still the variant.
 
 ### SIC
 
