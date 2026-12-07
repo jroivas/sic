@@ -306,8 +306,9 @@ when it blocks a part. Some will show up soon:
   caller compiles its own copy. It speeds sicpp (std's classes) too.
 - `dict` holds only int/string keys and word values. Compiler symbol tables
   need struct values.
-- The IR and AST want payload enums inside lists and recursive trees, which
-  needs generic containers of refcounted structs.
+- The AST may want payload enums inside lists and recursive trees, which
+  needs generic containers of refcounted structs. The IR doesn't: it is flat
+  structs and indexes (sic/design/ir.md).
 - `--emit-crate` support for a struct with list fields still has to be checked
   (step 6).
 - Done (0.3.3): a folder module's files see each other's types, typedefs
@@ -316,6 +317,8 @@ when it blocks a part. Some will show up soon:
   `sir.sic` (the reader and writer).
 - Done (0.3.3): a call goes to a function before an enum variant of the
   same name (`cbor::Major::Map` hid a test's `Map()`).
+- Done (0.3.3): `f().dup` ran `f()` twice (the `.sir` reader read two
+  strings per `r.text().dup`).
 
 ## Done when (0.4.0)
 
