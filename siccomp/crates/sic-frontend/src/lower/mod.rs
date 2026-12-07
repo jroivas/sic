@@ -4095,6 +4095,10 @@ impl Lowerer {
                 // A floating global (`double x = 100;`, `float f = 1.0 / 3;`) takes
                 // the expression's floating value — an integer constant converted,
                 // not its bit pattern stored.
+                // `long double x = 1.0L / 3;` exactly, as x87 arithmetic.
+                if *ir_ty == Type::Float80 {
+                    if let Some(x) = self.f80_operand(e) { return Some(Constant::F80(x)); }
+                }
                 if ir_ty.is_float() {
                     return self.eval_const_float(e).map(Constant::Float);
                 }
@@ -4129,12 +4133,13 @@ impl Lowerer {
                         let float_of = |ex: &Expr| -> Option<f64> {
                             match &ex.kind {
                                 ExprKind::FloatLit(f) => Some(*f),
+                                ExprKind::F80Lit(x) => Some(sic_ir::f80::to_f64(x)),
                                 ExprKind::DecimalLit(t) => t.parse().ok(),
                                 _ => None,
                             }
                         };
                         match &e.kind {
-                            ExprKind::FloatLit(_) | ExprKind::DecimalLit(_) => float_of(e).map(Constant::Float),
+                            ExprKind::FloatLit(_) | ExprKind::DecimalLit(_) | ExprKind::F80Lit(_) => float_of(e).map(Constant::Float),
                             ExprKind::Cast { expr: inner, .. } => float_of(inner).map(Constant::Float),
                             ExprKind::Unary { op: UnOpKind::Neg, expr: inner } =>
                                 float_of(inner).map(|f| Constant::Float(-f)),
@@ -4198,7 +4203,7 @@ impl Lowerer {
     /// arithmetic, so `(double)1 / 2` is 0.5.
     fn const_is_float(&self, e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::FloatLit(_) | ExprKind::DecimalLit(_) => true,
+            ExprKind::FloatLit(_) | ExprKind::DecimalLit(_) | ExprKind::F80Lit(_) => true,
             ExprKind::Cast { ty, .. } => matches!(lower_type(ty, &self.struct_types, self.ptr_size),
                 Ok(Type::Float32 | Type::Float64 | Type::Float80)),
             ExprKind::Unary { op: UnOpKind::Neg, expr } => self.const_is_float(expr),
@@ -4272,6 +4277,7 @@ impl Lowerer {
     fn eval_const_float(&self, e: &Expr) -> Option<f64> {
         match &e.kind {
             ExprKind::FloatLit(f) => return Some(*f),
+            ExprKind::F80Lit(x) => return Some(sic_ir::f80::to_f64(x)),
             ExprKind::DecimalLit(t) => return t.parse().ok(),
             _ => {}
         }
@@ -4635,8 +4641,8 @@ impl Lowerer {
                 None => false,
             },
             // `long double`: the x87 80-bit image (sic_ir::f80).
-            Type::Float80 => match self.eval_const_float(e) {
-                Some(f) => { buf[base..base + 16].copy_from_slice(&sic_ir::f80::f64_to_f80_bytes(f)); true }
+            Type::Float80 => match self.f80_operand(e).or_else(|| self.eval_const_float(e).map(sic_ir::f80::from_f64)) {
+                Some(x) => { buf[base..base + 16].copy_from_slice(&sic_ir::f80::image(&x)); true }
                 None => false,
             },
             Type::Pointer(_) => {
@@ -4677,6 +4683,45 @@ impl Lowerer {
     /// Evaluate a constant integer expression, extending [`eval_const_expr`] with
     /// type-dependent operators (`sizeof`) that need the type table. Recurses so
     /// `sizeof(T)` nested in arithmetic still folds.
+    /// A `long double` constant expression, exactly as x87 arithmetic computes
+    /// it (sic_ir::f80): literals, negation, conversions to `long double` and
+    /// `+ - * /`. None for anything else, or an infinite or NaN step; the caller
+    /// then evaluates it as a double.
+    fn const_f80(&self, e: &Expr) -> Option<sic_ir::f80::F80> {
+        use sic_ir::f80;
+        match &e.kind {
+            ExprKind::F80Lit(x) => Some(*x),
+            ExprKind::Unary { op: UnOpKind::Neg, expr } if is_f80_expr(expr) =>
+                self.const_f80(expr).map(|mut x| { x[9] ^= 0x80; x }),
+            ExprKind::Cast { ty, expr } if matches!(ty.ty, AstType::LongDouble) => self.f80_operand(expr),
+            ExprKind::BinOp { op, lhs, rhs } if is_f80_expr(e) => {
+                let (a, b) = (self.f80_operand(lhs)?, self.f80_operand(rhs)?);
+                match op {
+                    BinOpKind::Add => f80::add(&a, &b),
+                    BinOpKind::Sub => f80::sub(&a, &b),
+                    BinOpKind::Mul => f80::mul(&a, &b),
+                    _ => f80::div(&a, &b),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// An operand converted to `long double`: exact for an integer, a double's
+    /// value for a `double` expression (evaluated as C does, in double).
+    fn f80_operand(&self, e: &Expr) -> Option<sic_ir::f80::F80> {
+        if is_f80_expr(e) { return self.const_f80(e); }
+        if self.const_is_float(e) { return self.eval_const_float(e).map(sic_ir::f80::from_f64); }
+        // An unsigned 64-bit value past `i64::MAX` comes back negative.
+        let unsigned = match &e.kind {
+            ExprKind::UIntLit(..) => true,
+            ExprKind::Cast { ty, .. } => matches!(lower_type(ty, &self.struct_types, self.ptr_size),
+                Ok(Type::Int { signed: false, .. })),
+            _ => false,
+        };
+        self.eval_const_int(e).map(|v| sic_ir::f80::from_i128(if unsigned { v as u64 as i128 } else { v as i128 }))
+    }
+
     fn eval_const_int(&self, e: &Expr) -> Option<i64> {
         if self.const_is_float(e) { return None; }
         // A cast to a narrower integer type truncates to that width and re-signs.
@@ -5809,7 +5854,7 @@ pub(crate) fn const_bit_builtin(n: &str) -> Option<(&'static str, u32)> {
 /// it uses this, so a condition folds the same way it would run.
 pub(crate) fn builtin_constant_p(e: &Expr, enum_consts: &HashMap<String, i64>) -> bool {
     match &e.kind {
-        ExprKind::FloatLit(_) | ExprKind::DecimalLit(_) | ExprKind::StringLit(_) => true,
+        ExprKind::FloatLit(_) | ExprKind::DecimalLit(_) | ExprKind::F80Lit(_) | ExprKind::StringLit(_) => true,
         ExprKind::Unary { op: UnOpKind::Neg, expr } => builtin_constant_p(expr, enum_consts),
         _ if eval_const_expr(e, enum_consts).is_ok() => true,
         // Constant whatever its value: that evaluator knows no type sizes.
@@ -6510,6 +6555,19 @@ fn collect_decl_names(d: &Decl, out: &mut Vec<String>) {
     }
 }
 
+/// An expression of type `long double` the constant folder knows: a literal,
+/// a conversion to `long double`, or arithmetic with one of those.
+fn is_f80_expr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::F80Lit(_) => true,
+        ExprKind::Cast { ty, .. } => matches!(ty.ty, AstType::LongDouble),
+        ExprKind::Unary { op: UnOpKind::Neg, expr } => is_f80_expr(expr),
+        ExprKind::BinOp { op: BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul | BinOpKind::Div, lhs, rhs } =>
+            is_f80_expr(lhs) || is_f80_expr(rhs),
+        _ => false,
+    }
+}
+
 fn collect_expr_names(e: &Expr, out: &mut Vec<String>) {
     use ExprKind::*;
     match &e.kind {
@@ -6580,7 +6638,7 @@ fn collect_expr_names(e: &Expr, out: &mut Vec<String>) {
         OptField { base, .. } => collect_expr_names(base, out),
         // `typeid(e)` inspects only the type — `e` is never evaluated.
         TypeId(_) => {}
-        IntLit(..) | UIntLit(..) | BoolLit(_) | BigIntLit(_) | DecimalLit(_) | FloatLit(_) | StringLit(_) | WideStringLit(..) | CharLit(_) | Nullptr | LabelAddr(_)
+        IntLit(..) | UIntLit(..) | BoolLit(_) | BigIntLit(_) | DecimalLit(_) | FloatLit(_) | F80Lit(_) | StringLit(_) | WideStringLit(..) | CharLit(_) | Nullptr | LabelAddr(_)
         | SizeofType(_) | AlignofType(_) | TypesCompatible(..) | EnumVariant { .. } | TypeMember { .. } | TypeIdOf(_) => {}
     }
 }

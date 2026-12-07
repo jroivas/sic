@@ -205,9 +205,6 @@ impl<'ctx> Fx<'ctx, '_, '_> {
                     // An aggregate (a vector) is its address in the IR: its value.
                     let p = self.ptr_of(&a.val)?;
                     self.load(t, p)?
-                } else if a.ty == Type::Float80 {
-                    let d = self.typed(&a.val, cx.ctx.f64_type().into())?.into_float_value();
-                    self.b().build_float_ext(d, cx.ctx.x86_f80_type(), "")?.into()
                 } else { self.typed(&a.val, t)? };
                 tys.push(t.into());
                 vals.push(v.into());
@@ -264,10 +261,7 @@ impl<'ctx> Fx<'ctx, '_, '_> {
                     next += 1;
                 }
                 ParamPass::X87 => {
-                    if let Some(v) = self.lf.get_nth_param(next) {
-                        let d = self.b().build_float_trunc(v.into_float_value(), self.cx.ctx.f64_type(), "")?;
-                        self.vals.insert(id, d.into());
-                    }
+                    if let Some(v) = self.lf.get_nth_param(next) { self.vals.insert(id, v); }
                     next += 1;
                 }
                 ParamPass::Direct(chunks) => {
@@ -369,6 +363,17 @@ impl<'ctx> Fx<'ctx, '_, '_> {
                 BasicTypeEnum::FloatType(t) => t.const_float(*v).into(),
                 _ => self.cx.ctx.f64_type().const_float(*v).into(),
             },
+            // Exactly: the image as an `i80`, bit-cast (a constant fold).
+            Constant::F80(x) => {
+                let mut w = [0u8; 16];
+                w[..10].copy_from_slice(x);
+                let i = self.cx.int_type(80).const_int_arbitrary_precision(&[
+                    u64::from_le_bytes(w[..8].try_into().unwrap()), u64::from_le_bytes(w[8..].try_into().unwrap())]);
+                let f80 = self.cx.ctx.x86_f80_type();
+                use inkwell::{types::AsTypeRef, values::AsValueRef};
+                let v = unsafe { inkwell::llvm_sys::core::LLVMConstBitCast(i.as_value_ref(), f80.as_type_ref()) };
+                unsafe { inkwell::values::FloatValue::new(v) }.into()
+            }
             Constant::Bool(b) => self.cx.ctx.i8_type().const_int(*b as u64, false).into(),
             Constant::Null | Constant::Undef | Constant::Zeroinit => self.zero(hint),
             _ => self.zero(self.cx.ptr()),
@@ -455,7 +460,8 @@ impl<'ctx> Fx<'ctx, '_, '_> {
     }
 
     fn is_f80(&self, v: &Val) -> bool {
-        matches!(v, Val::Local(id) if self.types.get(&id.0) == Some(&Type::Float80))
+        matches!(v, Val::Const(Constant::F80(_)))
+            || matches!(v, Val::Local(id) if self.types.get(&id.0) == Some(&Type::Float80))
     }
 
     fn is_f80_store(&self, val: &Val, ptr: &Val) -> bool {
@@ -493,23 +499,15 @@ impl<'ctx> Fx<'ctx, '_, '_> {
             Instr::Load { dest, ptr, ty } | Instr::LoadReadonly { dest, ptr, ty } | Instr::VolatileLoad { dest, ptr, ty } => {
                 let volatile = matches!(i, Instr::VolatileLoad { .. }) || self.is_volatile(ptr);
                 let p = self.ptr_of(ptr)?;
-                if *ty == Type::Float80 {
-                    let x = self.load(cx.ctx.x86_f80_type().into(), p)?.into_float_value();
-                    if volatile { x.as_instruction_value().ok_or("load")?.set_volatile(true).map_err(|e| e.to_string())?; }
-                    let d = self.b().build_float_trunc(x, cx.ctx.f64_type(), "")?;
-                    self.set(*dest, d.into());
-                } else {
-                    let v = self.load(cx.operand_type(ty), p)?;
-                    if volatile { v.as_instruction_value().ok_or("load")?.set_volatile(true).map_err(|e| e.to_string())?; }
-                    self.set(*dest, v);
-                }
+                let v = self.load(cx.operand_type(ty), p)?;
+                if volatile { v.as_instruction_value().ok_or("load")?.set_volatile(true).map_err(|e| e.to_string())?; }
+                self.set(*dest, v);
             }
             Instr::Store { val, ptr } | Instr::VolatileStore { val, ptr } => {
                 let volatile = matches!(i, Instr::VolatileStore { .. }) || self.is_volatile(ptr);
                 let p = self.ptr_of(ptr)?;
                 if self.is_f80_store(val, ptr) {
-                    let d = self.typed(val, cx.ctx.f64_type().into())?.into_float_value();
-                    let x = self.b().build_float_ext(d, cx.ctx.x86_f80_type(), "")?;
+                    let x = self.typed(val, cx.ctx.x86_f80_type().into())?;
                     let ins = self.b().build_store(p, x)?;
                     ins.set_alignment(1).map_err(|e| e.to_string())?;
                     if volatile { ins.set_volatile(true).map_err(|e| e.to_string())?; }
@@ -995,8 +993,7 @@ impl<'ctx> Fx<'ctx, '_, '_> {
                     for x in cx.byval_attrs(size, align) { attrs.push((at, x)); }
                 }
                 Some(ParamPass::X87) => {
-                    let d = self.typed(a, cx.ctx.f64_type().into())?.into_float_value();
-                    let x = self.b().build_float_ext(d, cx.ctx.x86_f80_type(), "")?;
+                    let x = self.typed(a, cx.ctx.x86_f80_type().into())?;
                     vals.push(x.into());
                     tys.push(cx.ctx.x86_f80_type().into());
                 }
@@ -1058,11 +1055,6 @@ impl<'ctx> Fx<'ctx, '_, '_> {
                 return Ok(());
             }
         }
-        if *ret == Type::Float80 {
-            let t = self.b().build_float_trunc(v.into_float_value(), cx.ctx.f64_type(), "")?;
-            self.vals.insert(d, t.into());
-            return Ok(());
-        }
         self.vals.insert(d, v);
         Ok(())
     }
@@ -1081,10 +1073,6 @@ impl<'ctx> Fx<'ctx, '_, '_> {
             let next = self.gep_const(at, size)?;
             self.store(lp, next.into())?;
             if matches!(ty, Type::Struct(_) | Type::Union(_) | Type::Array { .. }) { return Ok(at.into()); }
-            if *ty == Type::Float80 {
-                let x = self.load(cx.ctx.x86_f80_type().into(), at)?.into_float_value();
-                return Ok(b.build_float_trunc(x, cx.ctx.f64_type(), "")?.into());
-            }
             return self.load(cx.value_type(ty), at);
         }
         let (i32t, i64t, p) = (cx.ctx.i32_type(), cx.ctx.i64_type(), cx.ptr());
@@ -1098,8 +1086,7 @@ impl<'ctx> Fx<'ctx, '_, '_> {
             let addr = b.build_int_to_ptr(al, overflow.get_type(), "")?;
             let next = self.gep_const(addr, 16)?;
             self.store(ovf_at, next.into())?;
-            let x = self.load(cx.ctx.x86_f80_type().into(), addr)?.into_float_value();
-            return Ok(b.build_float_trunc(x, cx.ctx.f64_type(), "")?.into());
+            return self.load(cx.ctx.x86_f80_type().into(), addr);
         }
         let t = cx.value_type(ty);
         let (field, threshold, step): (u64, u64, u64) = if t.is_float_type() { (4, 176, 16) } else { (0, 48, 8) };
@@ -1143,8 +1130,7 @@ impl<'ctx> Fx<'ctx, '_, '_> {
                     let im = self.load(f80, im_at)?;
                     self.b().build_aggregate_return(&[re, im])?;
                 } else if *ret == Type::Float80 {
-                    let d = self.typed(v, cx.ctx.f64_type().into())?.into_float_value();
-                    let x = self.b().build_float_ext(d, cx.ctx.x86_f80_type(), "")?;
+                    let x = self.typed(v, cx.ctx.x86_f80_type().into())?;
                     self.b().build_return(Some(&x))?;
                 } else if matches!(ret, Type::Struct(_) | Type::Union(_)) {
                     let AggClass::Regs(chunks) = classify_ret_cc(ret, cx.opts.ptr_size, cc) else { return Err("aggregate return".into()) };

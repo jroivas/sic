@@ -10,7 +10,7 @@ pub fn is_side_effect_free(e: &Expr) -> bool {
     match &e.kind {
         // Pure leaves.
         ExprKind::IntLit(..) | ExprKind::UIntLit(..) | ExprKind::BoolLit(_)
-        | ExprKind::BigIntLit(_) | ExprKind::DecimalLit(_) | ExprKind::FloatLit(_)
+        | ExprKind::BigIntLit(_) | ExprKind::DecimalLit(_) | ExprKind::FloatLit(_) | ExprKind::F80Lit(_)
         | ExprKind::StringLit(_) | ExprKind::CharLit(_) | ExprKind::Ident(_)
         | ExprKind::Nullptr | ExprKind::EnumVariant { .. } | ExprKind::TypeIdOf(_)
         | ExprKind::SizeofType(_) | ExprKind::AlignofType(_)

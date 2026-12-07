@@ -46,6 +46,9 @@ pub enum Constant {
     Int(i64),
     UInt(u64),
     Float(f64),
+    /// A `long double` constant exactly: its x87 image (`f80::F80`). The LLVM
+    /// back end computes with it; Cranelift rounds it to a double.
+    F80(crate::f80::F80),
     Bool(bool),
     Null,
     Undef,

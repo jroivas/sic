@@ -108,6 +108,12 @@ dotest() {
         echo "PASS $base (Cranelift only)"
         return 0
     fi
+    # `.llvm-only`: what only the LLVM back end does (`long double` in x87
+    # precision): the first line says what.
+    if [ "$BACKEND" != llvm ] && [ -f "$test.llvm-only" ]; then
+        echo "PASS $base (LLVM only)"
+        return 0
+    fi
     # `.skip-llvm`: optimized code from LLVM differs where C allows it; the first
     # line says how.
     if [ "$BACKEND" = llvm ] && [ -f "$test.skip-llvm" ] && [[ " ${CFLAGS:-} " != *" -O0 "* ]]; then

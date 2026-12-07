@@ -50,6 +50,8 @@ fn as_bool(e: &Expr) -> Option<bool> {
         ExprKind::UIntLit(v, _) => *v != 0,
         ExprKind::CharLit(v) => *v != 0,
         ExprKind::FloatLit(v) => *v != 0.0,
+        // Zero is all zero bits but the sign.
+        ExprKind::F80Lit(x) => x[..9].iter().any(|b| *b != 0) || x[9] & 0x7f != 0,
         ExprKind::BoolLit(b) => *b,
         ExprKind::Nullptr => false,
         _ => return None,

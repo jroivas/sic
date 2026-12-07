@@ -83,6 +83,7 @@ impl<'m> FuncCtx<'m> {
                 Ok(Type::Pointer(Box::new(Type::Function(Box::new(sig)))))
             }
             ExprKind::FloatLit(_) => Ok(Type::Float64),
+            ExprKind::F80Lit(_) => Ok(Type::Float80),
             // sic (sic.md §"Strings"): a string literal is a native `string` (a view
             // over the static bytes) by default; it decays to `char*` only where a
             // `char*` is expected. C keeps it a `char*`.

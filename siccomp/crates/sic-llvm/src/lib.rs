@@ -330,6 +330,7 @@ fn plain_bytes(g: &Global, size: usize) -> Option<Vec<u8>> {
             else if size <= 4 { (*v as f32).to_le_bytes().to_vec() }
             else { v.to_le_bytes().to_vec() }
         }
+        Some(Constant::F80(x)) => sic_ir::f80::image(x)[..size.min(16)].to_vec(),
         Some(Constant::GlobalAddr(_)) | Some(Constant::Aggregate { .. }) => return None,
         _ => vec![0u8; size.max(1)],
     })
@@ -456,7 +457,7 @@ fn define_globals(cx: &Cx<'_, '_>) -> R<()> {
             }
             _ => {
                 let bytes = plain_bytes(g, size).unwrap_or_default();
-                if matches!(g.init, Some(Constant::Bytes(_) | Constant::Int(_) | Constant::Float(_))) {
+                if matches!(g.init, Some(Constant::Bytes(_) | Constant::Int(_) | Constant::Float(_) | Constant::F80(_))) {
                     lg.set_initializer(&cx.ctx.const_string(&bytes, false));
                 } else {
                     lg.set_initializer(&cx.ctx.i8_type().array_type(bytes.len() as u32).const_zero());

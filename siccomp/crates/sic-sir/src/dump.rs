@@ -207,6 +207,13 @@ impl<'a> Dump<'a> {
                 let r = match at(c, 2) { Value::Array(r) => r.len(), _ => 0 };
                 format!("aggregate[{} bytes, {} relocs]", n, r)
             }
+            Some(10) => match at(c, 1) {
+                Value::Bytes(b) => match <[u8; 10]>::try_from(b.as_slice()) {
+                    Ok(x) => format!("{:?}L", sic_ir::f80::to_f64(&x)),
+                    Err(_) => "?".to_string(),
+                },
+                _ => "?".to_string(),
+            },
             _ => "?".to_string(),
         }
     }

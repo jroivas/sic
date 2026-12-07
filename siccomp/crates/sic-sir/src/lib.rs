@@ -190,6 +190,7 @@ impl Writer {
                     RelocTarget::Func(f) => arr(vec![uint(1), funcref(*f)]),
                 }])).collect()),
             ]),
+            Constant::F80(x) => arr(vec![uint(10), Value::Bytes(x.to_vec())]),
         }
     }
 
@@ -571,6 +572,7 @@ impl Reader {
             6 => Constant::Bytes(bytes(at(e, 1)?)?.to_vec()),
             7 => Constant::Zeroinit,
             8 => Constant::GlobalAddr(GlobalRef(u32_(at(e, 1)?)?)),
+            10 => Constant::F80(bytes(at(e, 1)?)?.try_into().map_err(|_| "an f80 constant is not 10 bytes".to_string())?),
             9 => Constant::Aggregate {
                 bytes: bytes(at(e, 1)?)?.to_vec(),
                 relocs: a(at(e, 2)?)?.iter().map(|r| {
