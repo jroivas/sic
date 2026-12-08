@@ -13,6 +13,9 @@
 
 ### Fixes
 
+- SIC: a forward declaration `struct X;` didn't make `X` a type, as a
+  definition does: `X *p` and `typedef X *R` were parse errors. Now `X` is an
+  opaque type until defined (in the file, or a file of the same folder module).
 - SIC folder modules: a function couldn't use a global or `const` of a file
   after its own ("undefined name"); only types and functions were known
   across files in any order. Now globals and constants are too.
