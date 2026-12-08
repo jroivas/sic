@@ -1,0 +1,67 @@
+// A self-test of llvmc.sic at run time (sic/tests/llvm/selftest.sh): builds
+// `i32 answer(i32 x) { return x + 42; }` through the declarations, verifies
+// it, emits an object for x86-64, and returns the module's text, or what
+// went wrong. headers.sh checks the declarations' types; this checks that
+// calls through them work.
+module llvm;
+
+import std;
+
+extern usize strlen(const char *s);
+
+// LLVM's message `s` as a string, disposed.
+static string Message(char *s)
+{
+    if (s == NULL) return "";
+    string out = string.create((u8 *)s, strlen(s)).dup;
+    LLVMDisposeMessage(s);
+    return out;
+}
+
+string SelfTest()
+{
+    if (sizeof(LLVMLinkage) != 4 || sizeof(LLVMBool) != 4) return "enum sizes";
+    LLVMContextRef ctx = LLVMContextCreate();
+    defer LLVMContextDispose(ctx);
+    LLVMModuleRef m = LLVMModuleCreateWithNameInContext("selftest", ctx);
+    defer LLVMDisposeModule(m);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+    defer LLVMDisposeBuilder(b);
+
+    LLVMTypeRef i32t = LLVMInt32TypeInContext(ctx);
+    LLVMTypeRef params[1] = { i32t };
+    LLVMTypeRef fty = LLVMFunctionType(i32t, params, 1, 0);
+    LLVMValueRef f = LLVMAddFunction(m, "answer", fty);
+    LLVMSetLinkage(f, LLVMLinkage::LLVMExternalLinkage);
+    LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, f, ""));
+    LLVMValueRef sum = LLVMBuildAdd(b, LLVMGetParam(f, 0), LLVMConstInt(i32t, 42, 0), "");
+    LLVMBuildRet(b, sum);
+
+    char *err = NULL;
+    if (LLVMVerifyModule(m, LLVMVerifierFailureAction::LLVMReturnStatusAction, &err) != 0)
+        return "verify: " + Message(err);
+    Message(err);
+
+    LLVMInitializeX86TargetInfo();
+    LLVMInitializeX86Target();
+    LLVMInitializeX86TargetMC();
+    LLVMInitializeX86AsmPrinter();
+    LLVMTargetRef target = NULL;
+    char *terr = NULL;
+    if (LLVMGetTargetFromTriple("x86_64-unknown-linux-gnu", &target, &terr) != 0)
+        return "target: " + Message(terr);
+    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(target, "x86_64-unknown-linux-gnu", "x86-64", "",
+        LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault, LLVMRelocMode::LLVMRelocPIC, LLVMCodeModel::LLVMCodeModelDefault);
+    defer LLVMDisposeTargetMachine(tm);
+    LLVMMemoryBufferRef obj = NULL;
+    char *eerr = NULL;
+    if (LLVMTargetMachineEmitToMemoryBuffer(tm, m, LLVMCodeGenFileType::LLVMObjectFile, &eerr, &obj) != 0)
+        return "emit: " + Message(eerr);
+    usize size = LLVMGetBufferSize(obj);
+    const char *start = LLVMGetBufferStart(obj);
+    bool elf = size > 4 && start[1] == 'E' && start[2] == 'L' && start[3] == 'F';
+    LLVMDisposeMemoryBuffer(obj);
+    if (!elf) return "emit: no ELF object";
+
+    return Message(LLVMPrintModuleToString(m));
+}

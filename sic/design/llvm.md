@@ -224,6 +224,15 @@ covers before the next.
    value types and store widths with sic-ir's; they are equal on every
    suite and SQLite.
 2. **`llvmc.sic` and `headers.sh`.**
+   **Done (2026-12-08):** `sic/llvm/llvmc.sic` declares 213 functions (the
+   LLVM-C ones sic-llvm's binary imports, less inkwell's own `LLVMIsA*`
+   checks) and 19 enums. `sic/tests/llvm/headers.sh` finds them all equal
+   to LLVM 21's headers (340 enum values and sizes), and catches a wrong
+   parameter type, a wrong enum value, and an extra or missing parameter.
+   `selftest.sh` builds, verifies and emits a small module through them
+   (`llvm::SelfTest`). Both run in `sic/build.sh --test`. The first version
+   was generated from the headers once; the file is kept by hand.
+   - **SIC fixed on the way (0.3.4):** `struct X;` makes `X` a type.
 3. **The plumbing:**
    - franken's `SicLlvm`, `Options` and `Object`;
    - sic/build.sh building `sic/llvm`;

@@ -1,0 +1,658 @@
+// LLVM-C, as LLVM 21 declares it: what the back end uses, declared by hand
+// (no #include; sic/design/llvm.md). sic/tests/llvm/headers.sh checks every
+// declaration and enum value here against LLVM's headers. The names are
+// LLVM's, so its documentation applies. Keep the declarations C-compatible
+// (one per line), for that check.
+module llvm;
+
+// ── Handles ─────────────────────────────────────────────────────────────────
+
+struct LLVMOpaqueAttributeRef;
+typedef struct LLVMOpaqueAttributeRef *LLVMAttributeRef;
+struct LLVMOpaqueBasicBlock;
+typedef struct LLVMOpaqueBasicBlock *LLVMBasicBlockRef;
+struct LLVMOpaqueBuilder;
+typedef struct LLVMOpaqueBuilder *LLVMBuilderRef;
+struct LLVMOpaqueContext;
+typedef struct LLVMOpaqueContext *LLVMContextRef;
+struct LLVMOpaqueDIBuilder;
+typedef struct LLVMOpaqueDIBuilder *LLVMDIBuilderRef;
+struct LLVMOpaqueDbgRecord;
+typedef struct LLVMOpaqueDbgRecord *LLVMDbgRecordRef;
+struct LLVMOpaqueError;
+typedef struct LLVMOpaqueError *LLVMErrorRef;
+struct LLVMOpaqueMemoryBuffer;
+typedef struct LLVMOpaqueMemoryBuffer *LLVMMemoryBufferRef;
+struct LLVMOpaqueMetadata;
+typedef struct LLVMOpaqueMetadata *LLVMMetadataRef;
+struct LLVMOpaqueModule;
+typedef struct LLVMOpaqueModule *LLVMModuleRef;
+struct LLVMOpaquePassBuilderOptions;
+typedef struct LLVMOpaquePassBuilderOptions *LLVMPassBuilderOptionsRef;
+struct LLVMOpaqueTargetData;
+typedef struct LLVMOpaqueTargetData *LLVMTargetDataRef;
+struct LLVMOpaqueTargetMachine;
+typedef struct LLVMOpaqueTargetMachine *LLVMTargetMachineRef;
+struct LLVMTarget;
+typedef struct LLVMTarget *LLVMTargetRef;
+struct LLVMOpaqueType;
+typedef struct LLVMOpaqueType *LLVMTypeRef;
+struct LLVMOpaqueUse;
+typedef struct LLVMOpaqueUse *LLVMUseRef;
+struct LLVMOpaqueValue;
+typedef struct LLVMOpaqueValue *LLVMValueRef;
+
+typedef i32 LLVMBool;
+typedef u32 LLVMAttributeIndex;
+typedef u32 LLVMDWARFTypeEncoding;
+
+// ── Enums ───────────────────────────────────────────────────────────────────
+
+enum LLVMAtomicOrdering {
+    LLVMAtomicOrderingNotAtomic = 0,
+    LLVMAtomicOrderingUnordered = 1,
+    LLVMAtomicOrderingMonotonic = 2,
+    LLVMAtomicOrderingAcquire = 4,
+    LLVMAtomicOrderingRelease = 5,
+    LLVMAtomicOrderingAcquireRelease = 6,
+    LLVMAtomicOrderingSequentiallyConsistent = 7,
+};
+
+enum LLVMAtomicRMWBinOp {
+    LLVMAtomicRMWBinOpXchg = 0,
+    LLVMAtomicRMWBinOpAdd = 1,
+    LLVMAtomicRMWBinOpSub = 2,
+    LLVMAtomicRMWBinOpAnd = 3,
+    LLVMAtomicRMWBinOpNand = 4,
+    LLVMAtomicRMWBinOpOr = 5,
+    LLVMAtomicRMWBinOpXor = 6,
+    LLVMAtomicRMWBinOpMax = 7,
+    LLVMAtomicRMWBinOpMin = 8,
+    LLVMAtomicRMWBinOpUMax = 9,
+    LLVMAtomicRMWBinOpUMin = 10,
+    LLVMAtomicRMWBinOpFAdd = 11,
+    LLVMAtomicRMWBinOpFSub = 12,
+    LLVMAtomicRMWBinOpFMax = 13,
+    LLVMAtomicRMWBinOpFMin = 14,
+    LLVMAtomicRMWBinOpUIncWrap = 15,
+    LLVMAtomicRMWBinOpUDecWrap = 16,
+    LLVMAtomicRMWBinOpUSubCond = 17,
+    LLVMAtomicRMWBinOpUSubSat = 18,
+    LLVMAtomicRMWBinOpFMaximum = 19,
+    LLVMAtomicRMWBinOpFMinimum = 20,
+};
+
+enum LLVMCodeGenFileType {
+    LLVMAssemblyFile = 0,
+    LLVMObjectFile = 1,
+};
+
+enum LLVMCodeGenOptLevel {
+    LLVMCodeGenLevelNone = 0,
+    LLVMCodeGenLevelLess = 1,
+    LLVMCodeGenLevelDefault = 2,
+    LLVMCodeGenLevelAggressive = 3,
+};
+
+enum LLVMCodeModel {
+    LLVMCodeModelDefault = 0,
+    LLVMCodeModelJITDefault = 1,
+    LLVMCodeModelTiny = 2,
+    LLVMCodeModelSmall = 3,
+    LLVMCodeModelKernel = 4,
+    LLVMCodeModelMedium = 5,
+    LLVMCodeModelLarge = 6,
+};
+
+// Flags, or-ed together: constants, not an enum (SIC enums take no |).
+typedef i32 LLVMDIFlags;     // an enum in DebugInfo.h: headers.sh checks its size
+const LLVMDIFlags LLVMDIFlagZero = 0;
+const LLVMDIFlags LLVMDIFlagPrivate = 1;
+const LLVMDIFlags LLVMDIFlagProtected = 2;
+const LLVMDIFlags LLVMDIFlagPublic = 3;
+const LLVMDIFlags LLVMDIFlagFwdDecl = 4;
+const LLVMDIFlags LLVMDIFlagAppleBlock = 8;
+const LLVMDIFlags LLVMDIFlagReservedBit4 = 16;
+const LLVMDIFlags LLVMDIFlagVirtual = 32;
+const LLVMDIFlags LLVMDIFlagArtificial = 64;
+const LLVMDIFlags LLVMDIFlagExplicit = 128;
+const LLVMDIFlags LLVMDIFlagPrototyped = 256;
+const LLVMDIFlags LLVMDIFlagObjcClassComplete = 512;
+const LLVMDIFlags LLVMDIFlagObjectPointer = 1024;
+const LLVMDIFlags LLVMDIFlagVector = 2048;
+const LLVMDIFlags LLVMDIFlagStaticMember = 4096;
+const LLVMDIFlags LLVMDIFlagLValueReference = 8192;
+const LLVMDIFlags LLVMDIFlagRValueReference = 16384;
+const LLVMDIFlags LLVMDIFlagReserved = 32768;
+const LLVMDIFlags LLVMDIFlagSingleInheritance = 65536;
+const LLVMDIFlags LLVMDIFlagMultipleInheritance = 131072;
+const LLVMDIFlags LLVMDIFlagVirtualInheritance = 196608;
+const LLVMDIFlags LLVMDIFlagIntroducedVirtual = 262144;
+const LLVMDIFlags LLVMDIFlagBitField = 524288;
+const LLVMDIFlags LLVMDIFlagNoReturn = 1048576;
+const LLVMDIFlags LLVMDIFlagTypePassByValue = 4194304;
+const LLVMDIFlags LLVMDIFlagTypePassByReference = 8388608;
+const LLVMDIFlags LLVMDIFlagEnumClass = 16777216;
+const LLVMDIFlags LLVMDIFlagFixedEnum = 16777216;
+const LLVMDIFlags LLVMDIFlagThunk = 33554432;
+const LLVMDIFlags LLVMDIFlagNonTrivial = 67108864;
+const LLVMDIFlags LLVMDIFlagBigEndian = 134217728;
+const LLVMDIFlags LLVMDIFlagLittleEndian = 268435456;
+const LLVMDIFlags LLVMDIFlagIndirectVirtualBase = 36;
+const LLVMDIFlags LLVMDIFlagAccessibility = 3;
+const LLVMDIFlags LLVMDIFlagPtrToMemberRep = 196608;
+
+enum LLVMDWARFEmissionKind {
+    LLVMDWARFEmissionNone = 0,
+    LLVMDWARFEmissionFull = 1,
+    LLVMDWARFEmissionLineTablesOnly = 2,
+};
+
+enum LLVMDWARFSourceLanguage {
+    LLVMDWARFSourceLanguageC89 = 0,
+    LLVMDWARFSourceLanguageC = 1,
+    LLVMDWARFSourceLanguageAda83 = 2,
+    LLVMDWARFSourceLanguageC_plus_plus = 3,
+    LLVMDWARFSourceLanguageCobol74 = 4,
+    LLVMDWARFSourceLanguageCobol85 = 5,
+    LLVMDWARFSourceLanguageFortran77 = 6,
+    LLVMDWARFSourceLanguageFortran90 = 7,
+    LLVMDWARFSourceLanguagePascal83 = 8,
+    LLVMDWARFSourceLanguageModula2 = 9,
+    LLVMDWARFSourceLanguageJava = 10,
+    LLVMDWARFSourceLanguageC99 = 11,
+    LLVMDWARFSourceLanguageAda95 = 12,
+    LLVMDWARFSourceLanguageFortran95 = 13,
+    LLVMDWARFSourceLanguagePLI = 14,
+    LLVMDWARFSourceLanguageObjC = 15,
+    LLVMDWARFSourceLanguageObjC_plus_plus = 16,
+    LLVMDWARFSourceLanguageUPC = 17,
+    LLVMDWARFSourceLanguageD = 18,
+    LLVMDWARFSourceLanguagePython = 19,
+    LLVMDWARFSourceLanguageOpenCL = 20,
+    LLVMDWARFSourceLanguageGo = 21,
+    LLVMDWARFSourceLanguageModula3 = 22,
+    LLVMDWARFSourceLanguageHaskell = 23,
+    LLVMDWARFSourceLanguageC_plus_plus_03 = 24,
+    LLVMDWARFSourceLanguageC_plus_plus_11 = 25,
+    LLVMDWARFSourceLanguageOCaml = 26,
+    LLVMDWARFSourceLanguageRust = 27,
+    LLVMDWARFSourceLanguageC11 = 28,
+    LLVMDWARFSourceLanguageSwift = 29,
+    LLVMDWARFSourceLanguageJulia = 30,
+    LLVMDWARFSourceLanguageDylan = 31,
+    LLVMDWARFSourceLanguageC_plus_plus_14 = 32,
+    LLVMDWARFSourceLanguageFortran03 = 33,
+    LLVMDWARFSourceLanguageFortran08 = 34,
+    LLVMDWARFSourceLanguageRenderScript = 35,
+    LLVMDWARFSourceLanguageBLISS = 36,
+    LLVMDWARFSourceLanguageKotlin = 37,
+    LLVMDWARFSourceLanguageZig = 38,
+    LLVMDWARFSourceLanguageCrystal = 39,
+    LLVMDWARFSourceLanguageC_plus_plus_17 = 40,
+    LLVMDWARFSourceLanguageC_plus_plus_20 = 41,
+    LLVMDWARFSourceLanguageC17 = 42,
+    LLVMDWARFSourceLanguageFortran18 = 43,
+    LLVMDWARFSourceLanguageAda2005 = 44,
+    LLVMDWARFSourceLanguageAda2012 = 45,
+    LLVMDWARFSourceLanguageHIP = 46,
+    LLVMDWARFSourceLanguageAssembly = 47,
+    LLVMDWARFSourceLanguageC_sharp = 48,
+    LLVMDWARFSourceLanguageMojo = 49,
+    LLVMDWARFSourceLanguageGLSL = 50,
+    LLVMDWARFSourceLanguageGLSL_ES = 51,
+    LLVMDWARFSourceLanguageHLSL = 52,
+    LLVMDWARFSourceLanguageOpenCL_CPP = 53,
+    LLVMDWARFSourceLanguageCPP_for_OpenCL = 54,
+    LLVMDWARFSourceLanguageSYCL = 55,
+    LLVMDWARFSourceLanguageRuby = 56,
+    LLVMDWARFSourceLanguageMove = 57,
+    LLVMDWARFSourceLanguageHylo = 58,
+    LLVMDWARFSourceLanguageMetal = 59,
+    LLVMDWARFSourceLanguageMips_Assembler = 60,
+    LLVMDWARFSourceLanguageGOOGLE_RenderScript = 61,
+    LLVMDWARFSourceLanguageBORLAND_Delphi = 62,
+};
+
+enum LLVMInlineAsmDialect {
+    LLVMInlineAsmDialectATT = 0,
+    LLVMInlineAsmDialectIntel = 1,
+};
+
+enum LLVMIntPredicate {
+    LLVMIntEQ = 32,
+    LLVMIntNE = 33,
+    LLVMIntUGT = 34,
+    LLVMIntUGE = 35,
+    LLVMIntULT = 36,
+    LLVMIntULE = 37,
+    LLVMIntSGT = 38,
+    LLVMIntSGE = 39,
+    LLVMIntSLT = 40,
+    LLVMIntSLE = 41,
+};
+
+enum LLVMLinkage {
+    LLVMExternalLinkage = 0,
+    LLVMAvailableExternallyLinkage = 1,
+    LLVMLinkOnceAnyLinkage = 2,
+    LLVMLinkOnceODRLinkage = 3,
+    LLVMLinkOnceODRAutoHideLinkage = 4,
+    LLVMWeakAnyLinkage = 5,
+    LLVMWeakODRLinkage = 6,
+    LLVMAppendingLinkage = 7,
+    LLVMInternalLinkage = 8,
+    LLVMPrivateLinkage = 9,
+    LLVMDLLImportLinkage = 10,
+    LLVMDLLExportLinkage = 11,
+    LLVMExternalWeakLinkage = 12,
+    LLVMGhostLinkage = 13,
+    LLVMCommonLinkage = 14,
+    LLVMLinkerPrivateLinkage = 15,
+    LLVMLinkerPrivateWeakLinkage = 16,
+};
+
+enum LLVMModuleFlagBehavior {
+    LLVMModuleFlagBehaviorError = 0,
+    LLVMModuleFlagBehaviorWarning = 1,
+    LLVMModuleFlagBehaviorRequire = 2,
+    LLVMModuleFlagBehaviorOverride = 3,
+    LLVMModuleFlagBehaviorAppend = 4,
+    LLVMModuleFlagBehaviorAppendUnique = 5,
+};
+
+enum LLVMOpcode {
+    LLVMRet = 1,
+    LLVMBr = 2,
+    LLVMSwitch = 3,
+    LLVMIndirectBr = 4,
+    LLVMInvoke = 5,
+    LLVMUnreachable = 7,
+    LLVMCallBr = 67,
+    LLVMFNeg = 66,
+    LLVMAdd = 8,
+    LLVMFAdd = 9,
+    LLVMSub = 10,
+    LLVMFSub = 11,
+    LLVMMul = 12,
+    LLVMFMul = 13,
+    LLVMUDiv = 14,
+    LLVMSDiv = 15,
+    LLVMFDiv = 16,
+    LLVMURem = 17,
+    LLVMSRem = 18,
+    LLVMFRem = 19,
+    LLVMShl = 20,
+    LLVMLShr = 21,
+    LLVMAShr = 22,
+    LLVMAnd = 23,
+    LLVMOr = 24,
+    LLVMXor = 25,
+    LLVMAlloca = 26,
+    LLVMLoad = 27,
+    LLVMStore = 28,
+    LLVMGetElementPtr = 29,
+    LLVMTrunc = 30,
+    LLVMZExt = 31,
+    LLVMSExt = 32,
+    LLVMFPToUI = 33,
+    LLVMFPToSI = 34,
+    LLVMUIToFP = 35,
+    LLVMSIToFP = 36,
+    LLVMFPTrunc = 37,
+    LLVMFPExt = 38,
+    LLVMPtrToInt = 39,
+    LLVMIntToPtr = 40,
+    LLVMBitCast = 41,
+    LLVMAddrSpaceCast = 60,
+    LLVMICmp = 42,
+    LLVMFCmp = 43,
+    LLVMPHI = 44,
+    LLVMCall = 45,
+    LLVMSelect = 46,
+    LLVMUserOp1 = 47,
+    LLVMUserOp2 = 48,
+    LLVMVAArg = 49,
+    LLVMExtractElement = 50,
+    LLVMInsertElement = 51,
+    LLVMShuffleVector = 52,
+    LLVMExtractValue = 53,
+    LLVMInsertValue = 54,
+    LLVMFreeze = 68,
+    LLVMFence = 55,
+    LLVMAtomicCmpXchg = 56,
+    LLVMAtomicRMW = 57,
+    LLVMResume = 58,
+    LLVMLandingPad = 59,
+    LLVMCleanupRet = 61,
+    LLVMCatchRet = 62,
+    LLVMCatchPad = 63,
+    LLVMCleanupPad = 64,
+    LLVMCatchSwitch = 65,
+};
+
+enum LLVMRealPredicate {
+    LLVMRealPredicateFalse = 0,
+    LLVMRealOEQ = 1,
+    LLVMRealOGT = 2,
+    LLVMRealOGE = 3,
+    LLVMRealOLT = 4,
+    LLVMRealOLE = 5,
+    LLVMRealONE = 6,
+    LLVMRealORD = 7,
+    LLVMRealUNO = 8,
+    LLVMRealUEQ = 9,
+    LLVMRealUGT = 10,
+    LLVMRealUGE = 11,
+    LLVMRealULT = 12,
+    LLVMRealULE = 13,
+    LLVMRealUNE = 14,
+    LLVMRealPredicateTrue = 15,
+};
+
+enum LLVMRelocMode {
+    LLVMRelocDefault = 0,
+    LLVMRelocStatic = 1,
+    LLVMRelocPIC = 2,
+    LLVMRelocDynamicNoPic = 3,
+    LLVMRelocROPI = 4,
+    LLVMRelocRWPI = 5,
+    LLVMRelocROPI_RWPI = 6,
+};
+
+enum LLVMTypeKind {
+    LLVMVoidTypeKind = 0,
+    LLVMHalfTypeKind = 1,
+    LLVMFloatTypeKind = 2,
+    LLVMDoubleTypeKind = 3,
+    LLVMX86_FP80TypeKind = 4,
+    LLVMFP128TypeKind = 5,
+    LLVMPPC_FP128TypeKind = 6,
+    LLVMLabelTypeKind = 7,
+    LLVMIntegerTypeKind = 8,
+    LLVMFunctionTypeKind = 9,
+    LLVMStructTypeKind = 10,
+    LLVMArrayTypeKind = 11,
+    LLVMPointerTypeKind = 12,
+    LLVMVectorTypeKind = 13,
+    LLVMMetadataTypeKind = 14,
+    LLVMTokenTypeKind = 16,
+    LLVMScalableVectorTypeKind = 17,
+    LLVMBFloatTypeKind = 18,
+    LLVMX86_AMXTypeKind = 19,
+    LLVMTargetExtTypeKind = 20,
+};
+
+enum LLVMValueKind {
+    LLVMArgumentValueKind = 0,
+    LLVMBasicBlockValueKind = 1,
+    LLVMMemoryUseValueKind = 2,
+    LLVMMemoryDefValueKind = 3,
+    LLVMMemoryPhiValueKind = 4,
+    LLVMFunctionValueKind = 5,
+    LLVMGlobalAliasValueKind = 6,
+    LLVMGlobalIFuncValueKind = 7,
+    LLVMGlobalVariableValueKind = 8,
+    LLVMBlockAddressValueKind = 9,
+    LLVMConstantExprValueKind = 10,
+    LLVMConstantArrayValueKind = 11,
+    LLVMConstantStructValueKind = 12,
+    LLVMConstantVectorValueKind = 13,
+    LLVMUndefValueValueKind = 14,
+    LLVMConstantAggregateZeroValueKind = 15,
+    LLVMConstantDataArrayValueKind = 16,
+    LLVMConstantDataVectorValueKind = 17,
+    LLVMConstantIntValueKind = 18,
+    LLVMConstantFPValueKind = 19,
+    LLVMConstantPointerNullValueKind = 20,
+    LLVMConstantTokenNoneValueKind = 21,
+    LLVMMetadataAsValueValueKind = 22,
+    LLVMInlineAsmValueKind = 23,
+    LLVMInstructionValueKind = 24,
+    LLVMPoisonValueValueKind = 25,
+    LLVMConstantTargetNoneValueKind = 26,
+    LLVMConstantPtrAuthValueKind = 27,
+};
+
+enum LLVMVerifierFailureAction {
+    LLVMAbortProcessAction = 0,
+    LLVMPrintMessageAction = 1,
+    LLVMReturnStatusAction = 2,
+};
+
+enum LLVMVisibility {
+    LLVMDefaultVisibility = 0,
+    LLVMHiddenVisibility = 1,
+    LLVMProtectedVisibility = 2,
+};
+
+// ── Functions ───────────────────────────────────────────────────────────────
+
+// Target.h (declared through a macro there).
+extern void LLVMInitializeX86TargetInfo();
+extern void LLVMInitializeX86Target();
+extern void LLVMInitializeX86TargetMC();
+extern void LLVMInitializeX86AsmPrinter();
+extern void LLVMInitializeX86AsmParser();
+extern void LLVMInitializeX86Disassembler();
+
+// Analysis.h
+extern LLVMBool LLVMVerifyModule(LLVMModuleRef M, LLVMVerifierFailureAction Action, char **OutMessage);
+
+// Core.h
+extern char *LLVMCreateMessage(const char *Message);
+extern void LLVMDisposeMessage(char *Message);
+extern LLVMContextRef LLVMContextCreate();
+extern void LLVMContextDispose(LLVMContextRef C);
+extern unsigned LLVMGetEnumAttributeKindForName(const char *Name, usize SLen);
+extern LLVMAttributeRef LLVMCreateEnumAttribute(LLVMContextRef C, unsigned KindID, u64 Val);
+extern LLVMAttributeRef LLVMCreateTypeAttribute(LLVMContextRef C, unsigned KindID, LLVMTypeRef type_ref);
+extern LLVMAttributeRef LLVMCreateStringAttribute(LLVMContextRef C, const char *K, unsigned KLength, const char *V, unsigned VLength);
+extern LLVMModuleRef LLVMModuleCreateWithNameInContext(const char *ModuleID, LLVMContextRef C);
+extern void LLVMDisposeModule(LLVMModuleRef M);
+extern void LLVMSetSourceFileName(LLVMModuleRef M, const char *Name, usize Len);
+extern const char *LLVMGetDataLayoutStr(LLVMModuleRef M);
+extern void LLVMSetDataLayout(LLVMModuleRef M, const char *DataLayoutStr);
+extern void LLVMSetTarget(LLVMModuleRef M, const char *Triple);
+extern void LLVMAddModuleFlag(LLVMModuleRef M, LLVMModuleFlagBehavior Behavior, const char *Key, usize KeyLen, LLVMMetadataRef Val);
+extern char *LLVMPrintModuleToString(LLVMModuleRef M);
+extern void LLVMSetModuleInlineAsm2(LLVMModuleRef M, const char *Asm, usize Len);
+extern LLVMValueRef LLVMGetInlineAsm(LLVMTypeRef Ty, const char *AsmString, usize AsmStringSize, const char *Constraints, usize ConstraintsSize, LLVMBool HasSideEffects, LLVMBool IsAlignStack, LLVMInlineAsmDialect Dialect, LLVMBool CanThrow);
+extern LLVMValueRef LLVMAddFunction(LLVMModuleRef M, const char *Name, LLVMTypeRef FunctionTy);
+extern LLVMValueRef LLVMGetNamedFunction(LLVMModuleRef M, const char *Name);
+extern LLVMValueRef LLVMGetFirstFunction(LLVMModuleRef M);
+extern LLVMValueRef LLVMGetNextFunction(LLVMValueRef Fn);
+extern LLVMTypeKind LLVMGetTypeKind(LLVMTypeRef Ty);
+extern char *LLVMPrintTypeToString(LLVMTypeRef Val);
+extern LLVMTypeRef LLVMInt1TypeInContext(LLVMContextRef C);
+extern LLVMTypeRef LLVMInt8TypeInContext(LLVMContextRef C);
+extern LLVMTypeRef LLVMInt16TypeInContext(LLVMContextRef C);
+extern LLVMTypeRef LLVMInt32TypeInContext(LLVMContextRef C);
+extern LLVMTypeRef LLVMInt64TypeInContext(LLVMContextRef C);
+extern LLVMTypeRef LLVMIntTypeInContext(LLVMContextRef C, unsigned NumBits);
+extern unsigned LLVMGetIntTypeWidth(LLVMTypeRef IntegerTy);
+extern LLVMTypeRef LLVMFloatTypeInContext(LLVMContextRef C);
+extern LLVMTypeRef LLVMDoubleTypeInContext(LLVMContextRef C);
+extern LLVMTypeRef LLVMX86FP80TypeInContext(LLVMContextRef C);
+extern LLVMTypeRef LLVMFunctionType(LLVMTypeRef ReturnType, LLVMTypeRef *ParamTypes, unsigned ParamCount, LLVMBool IsVarArg);
+extern LLVMTypeRef LLVMGetReturnType(LLVMTypeRef FunctionTy);
+extern LLVMTypeRef LLVMStructTypeInContext(LLVMContextRef C, LLVMTypeRef *ElementTypes, unsigned ElementCount, LLVMBool Packed);
+extern unsigned LLVMCountStructElementTypes(LLVMTypeRef StructTy);
+extern LLVMTypeRef LLVMGetElementType(LLVMTypeRef Ty);
+extern LLVMTypeRef LLVMArrayType(LLVMTypeRef ElementType, unsigned ElementCount);
+extern unsigned LLVMGetArrayLength(LLVMTypeRef ArrayTy);
+extern LLVMTypeRef LLVMPointerTypeInContext(LLVMContextRef C, unsigned AddressSpace);
+extern LLVMTypeRef LLVMVectorType(LLVMTypeRef ElementType, unsigned ElementCount);
+extern unsigned LLVMGetVectorSize(LLVMTypeRef VectorTy);
+extern LLVMTypeRef LLVMVoidTypeInContext(LLVMContextRef C);
+extern LLVMTypeRef LLVMTypeOf(LLVMValueRef Val);
+extern LLVMValueKind LLVMGetValueKind(LLVMValueRef Val);
+extern const char *LLVMGetValueName2(LLVMValueRef Val, usize *Length);
+extern void LLVMSetValueName2(LLVMValueRef Val, const char *Name, usize NameLen);
+extern char *LLVMPrintValueToString(LLVMValueRef Val);
+extern LLVMBool LLVMIsConstant(LLVMValueRef Val);
+extern LLVMBool LLVMIsUndef(LLVMValueRef Val);
+extern LLVMBool LLVMIsPoison(LLVMValueRef Val);
+extern LLVMValueRef LLVMIsAMDNode(LLVMValueRef Val);
+extern LLVMValueRef LLVMIsAMDString(LLVMValueRef Val);
+extern LLVMUseRef LLVMGetFirstUse(LLVMValueRef Val);
+extern LLVMValueRef LLVMConstNull(LLVMTypeRef Ty);
+extern LLVMValueRef LLVMConstAllOnes(LLVMTypeRef Ty);
+extern LLVMValueRef LLVMGetUndef(LLVMTypeRef Ty);
+extern LLVMBool LLVMIsNull(LLVMValueRef Val);
+extern LLVMValueRef LLVMConstPointerNull(LLVMTypeRef Ty);
+extern LLVMValueRef LLVMConstInt(LLVMTypeRef IntTy, unsigned long long N, LLVMBool SignExtend);
+extern LLVMValueRef LLVMConstIntOfArbitraryPrecision(LLVMTypeRef IntTy, unsigned NumWords, const u64 *Words);
+extern LLVMValueRef LLVMConstReal(LLVMTypeRef RealTy, double N);
+extern long long LLVMConstIntGetSExtValue(LLVMValueRef ConstantVal);
+extern LLVMValueRef LLVMConstStringInContext2(LLVMContextRef C, const char *Str, usize Length, LLVMBool DontNullTerminate);
+extern LLVMValueRef LLVMConstStructInContext(LLVMContextRef C, LLVMValueRef *ConstantVals, unsigned Count, LLVMBool Packed);
+extern LLVMValueRef LLVMConstArray2(LLVMTypeRef ElementTy, LLVMValueRef *ConstantVals, u64 Length);
+extern LLVMValueRef LLVMConstVector(LLVMValueRef *ScalarConstantVals, unsigned Size);
+extern LLVMValueRef LLVMConstGEP2(LLVMTypeRef Ty, LLVMValueRef ConstantVal, LLVMValueRef *ConstantIndices, unsigned NumIndices);
+extern LLVMValueRef LLVMConstIntToPtr(LLVMValueRef ConstantVal, LLVMTypeRef ToType);
+extern LLVMValueRef LLVMConstBitCast(LLVMValueRef ConstantVal, LLVMTypeRef ToType);
+extern LLVMBool LLVMIsDeclaration(LLVMValueRef Global);
+extern LLVMLinkage LLVMGetLinkage(LLVMValueRef Global);
+extern void LLVMSetLinkage(LLVMValueRef Global, LLVMLinkage Linkage);
+extern void LLVMSetSection(LLVMValueRef Global, const char *Section);
+extern LLVMVisibility LLVMGetVisibility(LLVMValueRef Global);
+extern void LLVMSetVisibility(LLVMValueRef Global, LLVMVisibility Viz);
+extern LLVMTypeRef LLVMGlobalGetValueType(LLVMValueRef Global);
+extern void LLVMSetAlignment(LLVMValueRef V, unsigned Bytes);
+extern LLVMValueRef LLVMAddGlobal(LLVMModuleRef M, LLVMTypeRef Ty, const char *Name);
+extern LLVMValueRef LLVMAddGlobalInAddressSpace(LLVMModuleRef M, LLVMTypeRef Ty, const char *Name, unsigned AddressSpace);
+extern LLVMValueRef LLVMGetNamedGlobal(LLVMModuleRef M, const char *Name);
+extern LLVMValueRef LLVMGetFirstGlobal(LLVMModuleRef M);
+extern LLVMValueRef LLVMGetNextGlobal(LLVMValueRef GlobalVar);
+extern void LLVMSetInitializer(LLVMValueRef GlobalVar, LLVMValueRef ConstantVal);
+extern LLVMBool LLVMIsThreadLocal(LLVMValueRef GlobalVar);
+extern void LLVMSetThreadLocal(LLVMValueRef GlobalVar, LLVMBool IsThreadLocal);
+extern void LLVMSetGlobalConstant(LLVMValueRef GlobalVar, LLVMBool IsConstant);
+extern unsigned LLVMLookupIntrinsicID(const char *Name, usize NameLen);
+extern LLVMValueRef LLVMGetIntrinsicDeclaration(LLVMModuleRef Mod, unsigned ID, LLVMTypeRef *ParamTypes, usize ParamCount);
+extern LLVMBool LLVMIntrinsicIsOverloaded(unsigned ID);
+extern void LLVMSetFunctionCallConv(LLVMValueRef Fn, unsigned CC);
+extern void LLVMAddAttributeAtIndex(LLVMValueRef F, LLVMAttributeIndex Idx, LLVMAttributeRef A);
+extern unsigned LLVMCountParams(LLVMValueRef Fn);
+extern LLVMValueRef LLVMGetParam(LLVMValueRef Fn, unsigned Index);
+extern LLVMMetadataRef LLVMMDStringInContext2(LLVMContextRef C, const char *Str, usize SLen);
+extern LLVMValueRef LLVMMetadataAsValue(LLVMContextRef C, LLVMMetadataRef MD);
+extern LLVMMetadataRef LLVMValueAsMetadata(LLVMValueRef Val);
+extern LLVMBasicBlockRef LLVMAppendBasicBlockInContext(LLVMContextRef C, LLVMValueRef Fn, const char *Name);
+extern LLVMOpcode LLVMGetInstructionOpcode(LLVMValueRef Inst);
+extern void LLVMSetInstructionCallConv(LLVMValueRef Instr, unsigned CC);
+extern void LLVMAddCallSiteAttribute(LLVMValueRef C, LLVMAttributeIndex Idx, LLVMAttributeRef A);
+extern LLVMBuilderRef LLVMCreateBuilderInContext(LLVMContextRef C);
+extern void LLVMPositionBuilderAtEnd(LLVMBuilderRef Builder, LLVMBasicBlockRef Block);
+extern LLVMBasicBlockRef LLVMGetInsertBlock(LLVMBuilderRef Builder);
+extern void LLVMDisposeBuilder(LLVMBuilderRef Builder);
+extern LLVMMetadataRef LLVMGetCurrentDebugLocation2(LLVMBuilderRef Builder);
+extern void LLVMSetCurrentDebugLocation2(LLVMBuilderRef Builder, LLVMMetadataRef Loc);
+extern LLVMValueRef LLVMBuildRetVoid(LLVMBuilderRef);
+extern LLVMValueRef LLVMBuildRet(LLVMBuilderRef, LLVMValueRef V);
+extern LLVMValueRef LLVMBuildAggregateRet(LLVMBuilderRef, LLVMValueRef *RetVals, unsigned N);
+extern LLVMValueRef LLVMBuildBr(LLVMBuilderRef, LLVMBasicBlockRef Dest);
+extern LLVMValueRef LLVMBuildCondBr(LLVMBuilderRef, LLVMValueRef If, LLVMBasicBlockRef Then, LLVMBasicBlockRef Else);
+extern LLVMValueRef LLVMBuildSwitch(LLVMBuilderRef, LLVMValueRef V, LLVMBasicBlockRef Else, unsigned NumCases);
+extern LLVMValueRef LLVMBuildUnreachable(LLVMBuilderRef);
+extern void LLVMAddCase(LLVMValueRef Switch, LLVMValueRef OnVal, LLVMBasicBlockRef Dest);
+extern LLVMValueRef LLVMBuildAdd(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildFAdd(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildSub(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildFSub(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildMul(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildFMul(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildUDiv(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildSDiv(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildFDiv(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildURem(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildSRem(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildShl(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildLShr(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildAShr(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildAnd(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildOr(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildXor(LLVMBuilderRef, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildNeg(LLVMBuilderRef, LLVMValueRef V, const char *Name);
+extern LLVMValueRef LLVMBuildFNeg(LLVMBuilderRef, LLVMValueRef V, const char *Name);
+extern LLVMValueRef LLVMBuildNot(LLVMBuilderRef, LLVMValueRef V, const char *Name);
+extern LLVMValueRef LLVMBuildMemSet(LLVMBuilderRef B, LLVMValueRef Ptr, LLVMValueRef Val, LLVMValueRef Len, unsigned Align);
+extern LLVMValueRef LLVMBuildMemCpy(LLVMBuilderRef B, LLVMValueRef Dst, unsigned DstAlign, LLVMValueRef Src, unsigned SrcAlign, LLVMValueRef Size);
+extern LLVMValueRef LLVMBuildMemMove(LLVMBuilderRef B, LLVMValueRef Dst, unsigned DstAlign, LLVMValueRef Src, unsigned SrcAlign, LLVMValueRef Size);
+extern LLVMValueRef LLVMBuildAlloca(LLVMBuilderRef, LLVMTypeRef Ty, const char *Name);
+extern LLVMValueRef LLVMBuildArrayAlloca(LLVMBuilderRef, LLVMTypeRef Ty, LLVMValueRef Val, const char *Name);
+extern LLVMValueRef LLVMBuildLoad2(LLVMBuilderRef, LLVMTypeRef Ty, LLVMValueRef PointerVal, const char *Name);
+extern LLVMValueRef LLVMBuildStore(LLVMBuilderRef, LLVMValueRef Val, LLVMValueRef Ptr);
+extern LLVMValueRef LLVMBuildGEP2(LLVMBuilderRef B, LLVMTypeRef Ty, LLVMValueRef Pointer, LLVMValueRef *Indices, unsigned NumIndices, const char *Name);
+extern void LLVMSetVolatile(LLVMValueRef MemoryAccessInst, LLVMBool IsVolatile);
+extern void LLVMSetOrdering(LLVMValueRef MemoryAccessInst, LLVMAtomicOrdering Ordering);
+extern LLVMValueRef LLVMBuildTrunc(LLVMBuilderRef, LLVMValueRef Val, LLVMTypeRef DestTy, const char *Name);
+extern LLVMValueRef LLVMBuildZExt(LLVMBuilderRef, LLVMValueRef Val, LLVMTypeRef DestTy, const char *Name);
+extern LLVMValueRef LLVMBuildSExt(LLVMBuilderRef, LLVMValueRef Val, LLVMTypeRef DestTy, const char *Name);
+extern LLVMValueRef LLVMBuildUIToFP(LLVMBuilderRef, LLVMValueRef Val, LLVMTypeRef DestTy, const char *Name);
+extern LLVMValueRef LLVMBuildSIToFP(LLVMBuilderRef, LLVMValueRef Val, LLVMTypeRef DestTy, const char *Name);
+extern LLVMValueRef LLVMBuildFPTrunc(LLVMBuilderRef, LLVMValueRef Val, LLVMTypeRef DestTy, const char *Name);
+extern LLVMValueRef LLVMBuildFPExt(LLVMBuilderRef, LLVMValueRef Val, LLVMTypeRef DestTy, const char *Name);
+extern LLVMValueRef LLVMBuildPtrToInt(LLVMBuilderRef, LLVMValueRef Val, LLVMTypeRef DestTy, const char *Name);
+extern LLVMValueRef LLVMBuildIntToPtr(LLVMBuilderRef, LLVMValueRef Val, LLVMTypeRef DestTy, const char *Name);
+extern LLVMValueRef LLVMBuildBitCast(LLVMBuilderRef, LLVMValueRef Val, LLVMTypeRef DestTy, const char *Name);
+extern LLVMValueRef LLVMBuildICmp(LLVMBuilderRef, LLVMIntPredicate Op, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildFCmp(LLVMBuilderRef, LLVMRealPredicate Op, LLVMValueRef LHS, LLVMValueRef RHS, const char *Name);
+extern LLVMValueRef LLVMBuildCall2(LLVMBuilderRef, LLVMTypeRef, LLVMValueRef Fn, LLVMValueRef *Args, unsigned NumArgs, const char *Name);
+extern LLVMValueRef LLVMBuildSelect(LLVMBuilderRef, LLVMValueRef If, LLVMValueRef Then, LLVMValueRef Else, const char *Name);
+extern LLVMValueRef LLVMBuildExtractElement(LLVMBuilderRef, LLVMValueRef VecVal, LLVMValueRef Index, const char *Name);
+extern LLVMValueRef LLVMBuildInsertElement(LLVMBuilderRef, LLVMValueRef VecVal, LLVMValueRef EltVal, LLVMValueRef Index, const char *Name);
+extern LLVMValueRef LLVMBuildShuffleVector(LLVMBuilderRef, LLVMValueRef V1, LLVMValueRef V2, LLVMValueRef Mask, const char *Name);
+extern LLVMValueRef LLVMBuildExtractValue(LLVMBuilderRef, LLVMValueRef AggVal, unsigned Index, const char *Name);
+extern LLVMValueRef LLVMBuildIsNotNull(LLVMBuilderRef, LLVMValueRef Val, const char *Name);
+extern LLVMValueRef LLVMBuildFence(LLVMBuilderRef B, LLVMAtomicOrdering ordering, LLVMBool singleThread, const char *Name);
+extern LLVMValueRef LLVMBuildAtomicRMW(LLVMBuilderRef B, LLVMAtomicRMWBinOp op, LLVMValueRef PTR, LLVMValueRef Val, LLVMAtomicOrdering ordering, LLVMBool singleThread);
+extern LLVMValueRef LLVMBuildAtomicCmpXchg(LLVMBuilderRef B, LLVMValueRef Ptr, LLVMValueRef Cmp, LLVMValueRef New, LLVMAtomicOrdering SuccessOrdering, LLVMAtomicOrdering FailureOrdering, LLVMBool SingleThread);
+extern const char *LLVMGetBufferStart(LLVMMemoryBufferRef MemBuf);
+extern usize LLVMGetBufferSize(LLVMMemoryBufferRef MemBuf);
+extern void LLVMDisposeMemoryBuffer(LLVMMemoryBufferRef MemBuf);
+
+// DebugInfo.h
+extern LLVMDIBuilderRef LLVMCreateDIBuilderDisallowUnresolved(LLVMModuleRef M);
+extern LLVMDIBuilderRef LLVMCreateDIBuilder(LLVMModuleRef M);
+extern void LLVMDisposeDIBuilder(LLVMDIBuilderRef Builder);
+extern void LLVMDIBuilderFinalize(LLVMDIBuilderRef Builder);
+extern LLVMMetadataRef LLVMDIBuilderCreateCompileUnit(LLVMDIBuilderRef Builder, LLVMDWARFSourceLanguage Lang, LLVMMetadataRef FileRef, const char *Producer, usize ProducerLen, LLVMBool isOptimized, const char *Flags, usize FlagsLen, unsigned RuntimeVer, const char *SplitName, usize SplitNameLen, LLVMDWARFEmissionKind Kind, unsigned DWOId, LLVMBool SplitDebugInlining, LLVMBool DebugInfoForProfiling, const char *SysRoot, usize SysRootLen, const char *SDK, usize SDKLen);
+extern LLVMMetadataRef LLVMDIBuilderCreateFile(LLVMDIBuilderRef Builder, const char *Filename, usize FilenameLen, const char *Directory, usize DirectoryLen);
+extern LLVMMetadataRef LLVMDIBuilderCreateFunction(LLVMDIBuilderRef Builder, LLVMMetadataRef Scope, const char *Name, usize NameLen, const char *LinkageName, usize LinkageNameLen, LLVMMetadataRef File, unsigned LineNo, LLVMMetadataRef Ty, LLVMBool IsLocalToUnit, LLVMBool IsDefinition, unsigned ScopeLine, LLVMDIFlags Flags, LLVMBool IsOptimized);
+extern LLVMMetadataRef LLVMDIBuilderCreateDebugLocation(LLVMContextRef Ctx, unsigned Line, unsigned Column, LLVMMetadataRef Scope, LLVMMetadataRef InlinedAt);
+extern unsigned LLVMDILocationGetLine(LLVMMetadataRef Location);
+extern LLVMMetadataRef LLVMDIBuilderCreateSubroutineType(LLVMDIBuilderRef Builder, LLVMMetadataRef File, LLVMMetadataRef *ParameterTypes, unsigned NumParameterTypes, LLVMDIFlags Flags);
+extern LLVMMetadataRef LLVMDIBuilderCreateUnionType(LLVMDIBuilderRef Builder, LLVMMetadataRef Scope, const char *Name, usize NameLen, LLVMMetadataRef File, unsigned LineNumber, u64 SizeInBits, u32 AlignInBits, LLVMDIFlags Flags, LLVMMetadataRef *Elements, unsigned NumElements, unsigned RunTimeLang, const char *UniqueId, usize UniqueIdLen);
+extern LLVMMetadataRef LLVMDIBuilderCreateArrayType(LLVMDIBuilderRef Builder, u64 Size, u32 AlignInBits, LLVMMetadataRef Ty, LLVMMetadataRef *Subscripts, unsigned NumSubscripts);
+extern LLVMMetadataRef LLVMDIBuilderCreateBasicType(LLVMDIBuilderRef Builder, const char *Name, usize NameLen, u64 SizeInBits, LLVMDWARFTypeEncoding Encoding, LLVMDIFlags Flags);
+extern LLVMMetadataRef LLVMDIBuilderCreatePointerType(LLVMDIBuilderRef Builder, LLVMMetadataRef PointeeTy, u64 SizeInBits, u32 AlignInBits, unsigned AddressSpace, const char *Name, usize NameLen);
+extern LLVMMetadataRef LLVMDIBuilderCreateStructType(LLVMDIBuilderRef Builder, LLVMMetadataRef Scope, const char *Name, usize NameLen, LLVMMetadataRef File, unsigned LineNumber, u64 SizeInBits, u32 AlignInBits, LLVMDIFlags Flags, LLVMMetadataRef DerivedFrom, LLVMMetadataRef *Elements, unsigned NumElements, unsigned RunTimeLang, LLVMMetadataRef VTableHolder, const char *UniqueId, usize UniqueIdLen);
+extern LLVMMetadataRef LLVMDIBuilderCreateMemberType(LLVMDIBuilderRef Builder, LLVMMetadataRef Scope, const char *Name, usize NameLen, LLVMMetadataRef File, unsigned LineNo, u64 SizeInBits, u32 AlignInBits, u64 OffsetInBits, LLVMDIFlags Flags, LLVMMetadataRef Ty);
+extern LLVMMetadataRef LLVMDIBuilderGetOrCreateSubrange(LLVMDIBuilderRef Builder, i64 LowerBound, i64 Count);
+extern LLVMMetadataRef LLVMDIBuilderCreateExpression(LLVMDIBuilderRef Builder, u64 *Addr, usize Length);
+extern LLVMDbgRecordRef LLVMDIBuilderInsertDeclareRecordAtEnd(LLVMDIBuilderRef Builder, LLVMValueRef Storage, LLVMMetadataRef VarInfo, LLVMMetadataRef Expr, LLVMMetadataRef DebugLoc, LLVMBasicBlockRef Block);
+extern LLVMMetadataRef LLVMDIBuilderCreateAutoVariable(LLVMDIBuilderRef Builder, LLVMMetadataRef Scope, const char *Name, usize NameLen, LLVMMetadataRef File, unsigned LineNo, LLVMMetadataRef Ty, LLVMBool AlwaysPreserve, LLVMDIFlags Flags, u32 AlignInBits);
+extern LLVMMetadataRef LLVMDIBuilderCreateParameterVariable(LLVMDIBuilderRef Builder, LLVMMetadataRef Scope, const char *Name, usize NameLen, unsigned ArgNo, LLVMMetadataRef File, unsigned LineNo, LLVMMetadataRef Ty, LLVMBool AlwaysPreserve, LLVMDIFlags Flags);
+extern void LLVMSetSubprogram(LLVMValueRef Func, LLVMMetadataRef SP);
+
+// Error.h
+extern char *LLVMGetErrorMessage(LLVMErrorRef Err);
+
+// Target.h
+extern void LLVMDisposeTargetData(LLVMTargetDataRef TD);
+extern char *LLVMCopyStringRepOfTargetData(LLVMTargetDataRef TD);
+
+// TargetMachine.h
+extern LLVMBool LLVMGetTargetFromTriple(const char *Triple, LLVMTargetRef *T, char **ErrorMessage);
+extern LLVMTargetMachineRef LLVMCreateTargetMachine(LLVMTargetRef T, const char *Triple, const char *CPU, const char *Features, LLVMCodeGenOptLevel Level, LLVMRelocMode Reloc, LLVMCodeModel CodeModel);
+extern void LLVMDisposeTargetMachine(LLVMTargetMachineRef T);
+extern LLVMTargetDataRef LLVMCreateTargetDataLayout(LLVMTargetMachineRef T);
+extern LLVMBool LLVMTargetMachineEmitToMemoryBuffer(LLVMTargetMachineRef T, LLVMModuleRef M, LLVMCodeGenFileType codegen, char **ErrorMessage, LLVMMemoryBufferRef *OutMemBuf);
+extern char *LLVMGetDefaultTargetTriple();
+
+// Transforms/PassBuilder.h
+extern LLVMErrorRef LLVMRunPasses(LLVMModuleRef M, const char *Passes, LLVMTargetMachineRef TM, LLVMPassBuilderOptionsRef Options);
+extern LLVMPassBuilderOptionsRef LLVMCreatePassBuilderOptions();
+extern void LLVMDisposePassBuilderOptions(LLVMPassBuilderOptionsRef Options);

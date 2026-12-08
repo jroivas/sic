@@ -228,7 +228,9 @@ sic/
                    (SIC_SIR_ROUNDTRIP=sic), bytes in and out
   cbor/            module `cbor`: CBOR encoder and decoder, no IR (step 2)
   ir/              module `ir`: the IR's types, ReadSir and WriteSir (step 2)
-  llvm/  opt/  parser/  lower/  driver/  ...
+  llvm/            module `llvm`: the LLVM back end (step 3); llvmc.sic is
+                   LLVM-C, tests/llvm/headers.sh checks it
+  opt/  parser/  lower/  driver/  ...
   franken/         Rust crate: siccomp crates by path + the SIC parts
     build.rs       links each built sic/<part> library, sets cfg(sic_<part>)
     src/main.rs    the driver library with SIC stages swapped in

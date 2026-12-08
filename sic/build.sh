@@ -87,6 +87,12 @@ if [ -n "$TEST" ]; then
         echo ">> module $lib: $out"
         [ "$ok" = 1 ] || exit 1
     done
+    # LLVM-C declared by hand (sic/llvm/llvmc.sic): against LLVM's headers,
+    # and called at run time.
+    if [[ ",$BACKENDS," == *,llvm,* ]]; then
+        echo ">> $("$ROOT/sic/tests/llvm/headers.sh")"
+        echo ">> $("$ROOT/sic/tests/llvm/selftest.sh" "$BOOT")"
+    fi
 fi
 
 T="$CARGO_TARGET_DIR/$PROFILE"
