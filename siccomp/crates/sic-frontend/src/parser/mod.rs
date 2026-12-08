@@ -22,6 +22,10 @@ pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     typedefs: HashSet<String>,
+    /// sic: struct names only forward-declared (`struct X;`), never defined
+    /// in the unit or its folder module: a bare `X` is the tag reference
+    /// `struct X` (an opaque type), as C's.
+    forward_structs: HashSet<String>,
     /// sic generic-enum names (`enum Option<T> {…}`), so `Option<int>` in a type
     /// position parses as an instantiation rather than a `<` comparison.
     generic_enums: HashSet<String>,
@@ -205,6 +209,7 @@ impl Parser {
 
     pub fn new_lang(tokens: Vec<Token>, source_file: String, lang: Lang) -> Self {
         let mut typedefs = HashSet::default();
+        let mut forward_structs = HashSet::default();
         let mut generic_enums = HashSet::default();
         // sic prelude (sic.md §"Match"): `Option`/`Result` are always available as
         // generic enums, so `Option<int>` parses as an instantiation and the names
@@ -231,9 +236,13 @@ impl Parser {
             // its definition (`S f(void);` … `struct S { … };`), as a SIC type
             // name needs no `struct` keyword. Only SIC sources: a C header keeps
             // C's rules.
-            scan_type_names(&tokens, &mut typedefs);
+            let mut defined = HashSet::default();
+            scan_type_names(&tokens, &mut defined, &mut forward_structs);
+            forward_structs.retain(|n| !defined.contains(n));
+            typedefs.extend(defined);
+            typedefs.extend(forward_structs.iter().cloned());
         }
-        let mut p = Parser { complex_typedefs: HashSet::default(), typedef_aligns: HashMap::default(), stmt_attrs: false, array_typedefs: HashMap::default(), pending_visibility: None, decl_hidden: false, hidden: HashSet::default(), visible: HashSet::default(), volatile_typedefs: HashSet::default(), lazy_bodies: Vec::new(), tokens, pos: 0, typedefs, generic_enums, generic_fns, pending_type_params: Vec::new(), expr_types: Vec::new(), ns_depth: 0, ns_path: Vec::new(), in_module: false, kw_names: false, local_labels: Vec::new(), addr_labels: None, local_label_count: 0, src_chars: Vec::new(), source_file, lang, pending_vector_size: None, pending_constructor: None, pending_always_inline: false, always_inline: Vec::new(), pending_noinline: false, pending_cc: None, noinline: Vec::new(), weak_fns: Vec::new(), file_asm: Vec::new(), pending_alias: None, pending_gnu_inline: false, gnu_inline: Vec::new(), pending_used: false, pending_section: None, used_fns: Vec::new(), pending_asm_label: None, reg_vars: Vec::new(), fn_sections: Vec::new(), pending_no_ssp: false, no_stack_protector: Vec::new(), pending_patchable: None, patchable_entry: Vec::new(), pending_target: None, fn_targets: Vec::new(), pending_noreturn: false, noreturn: Vec::new(), pending_ms_abi: false, decl_ms_abi: false, ms_abi_fns: Vec::new(), pending_weak: false, pending_cleanup: None, pending_unused: false, local_decls: Vec::new(), pending_thread_local: false, pending_packed: false, pending_order: None, pending_aligned: None, pending_aligned_expr: None, pending_private: false, pending_async: false, func_vars: HashSet::default(), pending_decls: Vec::new(), macros: HashMap::default(), macro_matching: false, macro_expansions: 0, macro_counter: 0, declared_fns: HashSet::default(), stmt_block_item: false, macro_depth: 0, last_macro: String::new(), prelude_macros: HashSet::default(), last_expansion: String::new(), strict_files: Vec::new(), decl_external: false, private_decl: false, private_syms: Vec::new() };
+        let mut p = Parser { forward_structs, complex_typedefs: HashSet::default(), typedef_aligns: HashMap::default(), stmt_attrs: false, array_typedefs: HashMap::default(), pending_visibility: None, decl_hidden: false, hidden: HashSet::default(), visible: HashSet::default(), volatile_typedefs: HashSet::default(), lazy_bodies: Vec::new(), tokens, pos: 0, typedefs, generic_enums, generic_fns, pending_type_params: Vec::new(), expr_types: Vec::new(), ns_depth: 0, ns_path: Vec::new(), in_module: false, kw_names: false, local_labels: Vec::new(), addr_labels: None, local_label_count: 0, src_chars: Vec::new(), source_file, lang, pending_vector_size: None, pending_constructor: None, pending_always_inline: false, always_inline: Vec::new(), pending_noinline: false, pending_cc: None, noinline: Vec::new(), weak_fns: Vec::new(), file_asm: Vec::new(), pending_alias: None, pending_gnu_inline: false, gnu_inline: Vec::new(), pending_used: false, pending_section: None, used_fns: Vec::new(), pending_asm_label: None, reg_vars: Vec::new(), fn_sections: Vec::new(), pending_no_ssp: false, no_stack_protector: Vec::new(), pending_patchable: None, patchable_entry: Vec::new(), pending_target: None, fn_targets: Vec::new(), pending_noreturn: false, noreturn: Vec::new(), pending_ms_abi: false, decl_ms_abi: false, ms_abi_fns: Vec::new(), pending_weak: false, pending_cleanup: None, pending_unused: false, local_decls: Vec::new(), pending_thread_local: false, pending_packed: false, pending_order: None, pending_aligned: None, pending_aligned_expr: None, pending_private: false, pending_async: false, func_vars: HashSet::default(), pending_decls: Vec::new(), macros: HashMap::default(), macro_matching: false, macro_expansions: 0, macro_counter: 0, declared_fns: HashSet::default(), stmt_block_item: false, macro_depth: 0, last_macro: String::new(), prelude_macros: HashSet::default(), last_expansion: String::new(), strict_files: Vec::new(), decl_external: false, private_decl: false, private_syms: Vec::new() };
         if lang == Lang::Sic { p.load_prelude_macros(); }
         p
     }
@@ -263,6 +272,10 @@ impl Parser {
     /// file): their types, generic functions and macros are this file's too.
     pub fn set_module_scope(&mut self, scope: &ModuleScope) {
         self.typedefs.extend(scope.types.iter().cloned());
+        self.typedefs.extend(scope.forward.iter().cloned());
+        // Forward here but defined by a sibling: a named type after all.
+        self.forward_structs.retain(|n| !scope.types.contains(n));
+        self.forward_structs.extend(scope.forward.iter().cloned());
         self.generic_fns.extend(scope.generic_fns.iter().cloned());
         for (n, m) in &scope.macros { self.macros.insert(n.clone(), m.clone()); }
     }
@@ -1640,8 +1653,8 @@ impl Parser {
         // sic (C++-style): a `struct`/`union` *definition* also makes its tag usable
         // as a bare type name (`BufferData *p`, not just `struct BufferData *p`), so
         // register it. C keeps tags and typedefs in separate namespaces, so this is
-        // sic-only; a body is required (a forward `struct X;` reference does not
-        // introduce the bare name).
+        // sic-only; a body is required. (A forward declaration `struct X;` names a
+        // type too: `scan_type_names` and `forward_structs`.)
         if self.lang == Lang::Sic && fields.is_some() {
             if let Some(n) = &name { self.typedefs.insert(n.clone()); }
         }
@@ -1975,6 +1988,12 @@ impl Parser {
             }
             self.eat_generic_gt()?;
             return Ok(AstType::Generic { name, args });
+        }
+        // Only forward-declared: the tag `struct X`, incomplete (an opaque type).
+        if self.lang == Lang::Sic && self.forward_structs.contains(&name) {
+            return Ok(AstType::Struct(StructDef { name: Some(name), pack: None, fields: None, align: None,
+                align_expr: None, packed: false, order: crate::ast::StructOrder::Default, methods: Vec::new(),
+                private: false, span: self.span() }));
         }
         Ok(AstType::Named(name))
     }
@@ -5161,6 +5180,8 @@ fn is_kw_word(t: &Token) -> bool {
 #[derive(Default, Clone)]
 pub struct ModuleScope {
     types: HashSet<String>,
+    /// Struct names forward-declared in some file and defined in none.
+    forward: HashSet<String>,
     generic_fns: HashSet<String>,
     macros: HashMap<String, MacroDef>,
 }
@@ -5170,7 +5191,7 @@ impl ModuleScope {
     pub fn of(files: &[(&[Token], &[char], &str)]) -> Result<ModuleScope> {
         let mut scope = ModuleScope::default();
         for (tokens, chars, path) in files {
-            scan_type_names(tokens, &mut scope.types);
+            scan_type_names(tokens, &mut scope.types, &mut scope.forward);
             let mut params = HashSet::default();
             scan_generic_fns(tokens, &mut scope.generic_fns, &mut params);
             // The macro definitions, parsed where they stand.
@@ -5189,6 +5210,7 @@ impl ModuleScope {
                 if !p.prelude_macros.contains(&n) { scope.macros.insert(n, m); }
             }
         }
+        scope.forward.retain(|n| !scope.types.contains(n));
         Ok(scope)
     }
 }
@@ -5197,13 +5219,23 @@ impl ModuleScope {
 /// needs no `struct` keyword, so `S f(void);` may come before `struct S {…}`.
 /// Only SIC sources: a C header keeps C's rules. A typedef's names are the
 /// identifiers before a `;`, `,` or `[`, or in `(*name)`, outside its braces.
-fn scan_type_names(tokens: &[Token], types: &mut HashSet<String>) {
+/// The type names a SIC unit defines (`struct S {`, typedefs), and in
+/// `forward` the structs it forward-declares (`struct S;`).
+fn scan_type_names(tokens: &[Token], types: &mut HashSet<String>, forward: &mut HashSet<String>) {
     let sic = |t: &Token| t.span.file.as_deref().map_or(true, |f| f.ends_with(".sic"));
-    for w in tokens.windows(3) {
+    for (i, w) in tokens.windows(3).enumerate() {
         if matches!(w[0].kind, TokenKind::Struct | TokenKind::Union | TokenKind::Enum | TokenKind::Bitfield)
             && w[1].kind == TokenKind::Ident && w[2].kind == TokenKind::LBrace && sic(&w[1])
         {
             types.insert(w[1].text.clone());
+        }
+        // `struct S;` as a declaration of its own (not `x = struct S;`-like
+        // fragments: it starts a statement).
+        let starts = i == 0 || matches!(tokens[i - 1].kind, TokenKind::Semi | TokenKind::RBrace | TokenKind::LBrace);
+        if w[0].kind == TokenKind::Struct && w[1].kind == TokenKind::Ident && w[2].kind == TokenKind::Semi
+            && starts && sic(&w[1])
+        {
+            forward.insert(w[1].text.clone());
         }
     }
     let mut depth = 0i32;

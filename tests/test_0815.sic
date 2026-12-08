@@ -1,0 +1,25 @@
+// A forward declaration `struct X;` makes `X` a type, as a definition does:
+// an opaque handle (a C library's), a typedef of a pointer to it, and a type
+// defined later under the same name.
+struct Handle;
+typedef Handle *HandleRef;
+struct Later;
+
+static HandleRef g_none = NULL;
+
+static int Count(Handle *h) { return h == NULL ? 0 : 1; }
+
+static int Use(Later *p);
+
+struct Later { int x; int y; };
+
+static int Use(Later *p) { return p->x + p->y; }
+
+int main()
+{
+    Later l;
+    l.x = 40;
+    l.y = 2;
+    HandleRef r = g_none;
+    return Use(&l) + Count(r) + Count((Handle *)&l);   // 42 + 0 + 1
+}

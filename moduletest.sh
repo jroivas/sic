@@ -244,6 +244,19 @@ if "$SIC" --emit-module fmodorder 2>err; then
 else
     bad "folder-module-later-globals" "emit failed: $(cat err)"
 fi
+# `struct X;` makes `X` a type: opaque when no file defines it, the definition
+# when a sibling does.
+mkdir -p fmodfwd
+printf 'module fmodfwd;\nstruct Handle;\nstruct Node;\nint Count(Handle *h) { return h == NULL ? 0 : 1; }\nint Sum(Node *n) { return n->a + n->b; }\n' > fmodfwd/a.sic
+printf 'module fmodfwd;\nstruct Node { int a; int b; };\nint Run() { Node n; n.a = 40; n.b = 2; return Sum(&n) + Count(NULL) + Count((Handle *)&n); }\n' > fmodfwd/b.sic
+if "$SIC" --emit-module fmodfwd 2>err; then
+    got=
+    printf 'import fmodfwd;\nint main() { return fmodfwd::Run(); }\n' > usefmodfwd.sic
+    "$SIC" usefmodfwd.sic -Ifmodfwd -o usefmodfwd 2>err && { ./usefmodfwd; got=$?; }
+    [ "${got:-0}" -eq 43 ] && ok "folder-module-forward-struct" || bad "folder-module-forward-struct" "expected 43, got ${got:-} $(cat err)"
+else
+    bad "folder-module-forward-struct" "emit failed: $(cat err)"
+fi
 
 # A namespace's statics are their file's too, by a bare name inside the
 # namespace or a qualified one.
