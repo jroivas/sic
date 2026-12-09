@@ -14,9 +14,11 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 cp -r "$ROOT/sic/llvm" "$tmp/llvm"
+# The libraries the module imports (sic/build.sh builds them first).
+export SIC_MODULE_PATH="$ROOT/sic/cbor:$ROOT/sic/ir${SIC_MODULE_PATH:+:$SIC_MODULE_PATH}"
 "$SIC" -O2 --emit-module "$tmp/llvm"
 printf 'import std;\nimport llvm;\nint main() { std::Print("{}", llvm::SelfTest()); return 0; }\n' > "$tmp/t.sic"
-SIC_MODULE_PATH="$tmp/llvm" "$SIC" "$tmp/t.sic" -o "$tmp/t" -L"$LIBDIR" -lLLVM-21 -Wl,-rpath,"$LIBDIR"
+SIC_MODULE_PATH="$tmp/llvm:$SIC_MODULE_PATH" "$SIC" "$tmp/t.sic" -o "$tmp/t" -L"$LIBDIR" -lLLVM-21 -Wl,-rpath,"$LIBDIR"
 "$tmp/t" > "$tmp/out"
 if diff -u "$ROOT/sic/tests/llvm/selftest.expected" "$tmp/out"; then
     echo "llvm::SelfTest: the module built through llvmc.sic is as expected"
