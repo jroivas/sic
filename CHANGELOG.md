@@ -13,6 +13,8 @@
 
 ### Fixes
 
+- `-g0` didn't turn debug information off (nor did `-g -g0`): the objects got
+  DWARF. Now the last `-g` flag wins, as with GCC.
 - SIC: a forward declaration `struct X;` didn't make `X` a type, as a
   definition does: `X *p` and `typedef X *R` were parse errors. Now `X` is an
   opaque type until defined (in the file, or a file of the same folder module).
