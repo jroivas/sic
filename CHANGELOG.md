@@ -19,6 +19,11 @@ the parts written so far in SIC (`SIC_PARTS`, `sic -print-parts`).
   sic-sir on every compile test and the SQLite amalgamation, in less than
   half the time. franken's `SIC_SIR_ROUNDTRIP=sic` passes every compile's IR
   through them, and the objects are the same as without it.
+- The LLVM back end in SIC (`sic/llvm`, [sic/design/llvm.md](sic/design/llvm.md)):
+  LLVM-C declared by hand and checked against LLVM's headers. With
+  `SIC_PARTS=+llvm` it builds the same LLVM module and object as the Rust back
+  end on every compile test, c-testsuite and SQLite (`sic/tests/diff-llvm.sh`),
+  in about the same time.
 
 ## 0.3.4 (unreleased)
 
