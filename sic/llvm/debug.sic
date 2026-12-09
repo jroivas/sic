@@ -1,0 +1,244 @@
+// `-g`: DWARF through LLVM's debug-info builder (sic-llvm's debug.rs). What
+// sic's IR carries: a compile unit for the source file, a subprogram per
+// defined function, its lines (`SrcLine`), and its parameters and locals on
+// their stack slots (`DbgVar`). Types: the scalars, pointers, arrays and
+// structs; a union has no members, nor a struct more than two pointers in (a
+// declaration, which a debugger looks up by name).
+module llvm;
+
+import std;
+import ir;
+
+extern char *realpath(const char *path, char *resolved);
+extern char *getcwd(char *buf, usize size);
+extern void free(void *p);
+
+// DWARF base type encodings (DW_ATE_*).
+static const u32 ATE_BOOLEAN = 0x02;
+static const u32 ATE_FLOAT = 0x04;
+static const u32 ATE_SIGNED = 0x05;
+static const u32 ATE_SIGNED_CHAR = 0x06;
+static const u32 ATE_UNSIGNED = 0x07;
+static const u32 ATE_UNSIGNED_CHAR = 0x08;
+
+// How many pointers in a struct still has its members.
+static const u32 MEMBERS_DEPTH = 2;
+
+private struct Debug {
+    Cx *cx;
+    LLVMDIBuilderRef di;
+    LLVMMetadataRef file;
+    LLVMMetadataRef cu;
+    // The module's named structs and unions (a type's index + 1), for a
+    // pointer's opaque pointee.
+    dict<string, u32> named;
+    // The types made, by sic-ir's text of the type and the depth.
+    dict<string, u64> types;
+
+    LLVMMetadataRef base(Debug *self, string name, u64 bits, u32 enc)
+    {
+        return LLVMDIBuilderCreateBasicType(self->di, self->cx->c(name), name.size, bits, enc, LLVMDIFlagZero);
+    }
+
+    LLVMMetadataRef fwd_decl(Debug *self, string name)
+    {
+        return LLVMDIBuilderCreateStructType(self->di, self->cu, self->cx->c(name), name.size, self->file, 0, 0, 0,
+                                             LLVMDIFlagFwdDecl, NULL, NULL, 0, 0, NULL, "", 0);
+    }
+
+    // `ty` as a DWARF type; NULL for `void` and what has no description.
+    LLVMMetadataRef ty(Debug *self, u32 ty) { return self->ty_at(ty, 0); }
+
+    LLVMMetadataRef ty_at(Debug *self, u32 ty, u32 depth)
+    {
+        ir::Module *m = self->cx->m;
+        string key = TypeText(m, ty) + std::Fmt("#{}", depth < MEMBERS_DEPTH + 1 ? depth : MEMBERS_DEPTH + 1);
+        u64 hit = self->types[key];
+        if (hit != 0) return (LLVMMetadataRef)hit;
+        u32 ps = self->cx->o->ptr_size;
+        ir::Type t = m->types[ty];
+        ir::TypeKind k = t.kind;
+        LLVMMetadataRef out = NULL;
+        if (k == ir::TypeKind::Void || k == ir::TypeKind::Function) return NULL;
+        if (k == ir::TypeKind::Bool) {
+            out = self->base("_Bool", 8, ATE_BOOLEAN);
+        } else if (k == ir::TypeKind::Int) {
+            string name = t.is_signed ? "int" : "unsigned int";
+            u32 enc = t.is_signed ? ATE_SIGNED : ATE_UNSIGNED;
+            if (t.bits == 8) {
+                name = t.is_signed ? "char" : "unsigned char";
+                enc = t.is_signed ? ATE_SIGNED_CHAR : ATE_UNSIGNED_CHAR;
+            } else if (t.bits == 16) {
+                name = t.is_signed ? "short" : "unsigned short";
+            } else if (t.bits == 64) {
+                name = t.is_signed ? "long long" : "unsigned long long";
+            } else if (t.bits == 128) {
+                name = t.is_signed ? "__int128" : "unsigned __int128";
+            }
+            out = self->base(name, t.bits, enc);
+        } else if (k == ir::TypeKind::Float32) {
+            out = self->base("float", 32, ATE_FLOAT);
+        } else if (k == ir::TypeKind::Float64) {
+            out = self->base("double", 64, ATE_FLOAT);
+        } else if (k == ir::TypeKind::Float80) {
+            out = self->base("long double", 80, ATE_FLOAT);
+        } else if (k == ir::TypeKind::Pointer) {
+            LLVMMetadataRef pointee = self->ty_at(t.elem, depth + 1);
+            if (pointee == NULL) pointee = self->base("void", 8, ATE_UNSIGNED);
+            out = LLVMDIBuilderCreatePointerType(self->di, pointee, (u64)ps * 8, ps * 8, 0, "", 0);
+        } else if (k == ir::TypeKind::Array) {
+            LLVMMetadataRef e = self->ty_at(t.elem, depth);
+            if (e == NULL) return NULL;
+            LLVMMetadataRef sub[1] = { LLVMDIBuilderGetOrCreateSubrange(self->di, 0, (i64)t.len) };
+            out = LLVMDIBuilderCreateArrayType(self->di, ir::SizeOf(m, ty) * 8, (u32)ir::AlignOf(m, ty) * 8, e, sub, 1);
+        } else if (k == ir::TypeKind::Struct) {
+            out = self->struct_type(ty, depth);
+            if (out == NULL) return NULL;
+        } else {
+            string name = t.has_name ? t.name : "";
+            out = LLVMDIBuilderCreateUnionType(self->di, self->cu, self->cx->c(name), name.size, self->file, 0,
+                                               ir::SizeOf(m, ty) * 8, (u32)ir::AlignOf(m, ty) * 8, LLVMDIFlagZero,
+                                               NULL, 0, 0, "", 0);
+        }
+        self->types[key] = (u64)out;
+        return out;
+    }
+
+    LLVMMetadataRef struct_type(Debug *self, u32 ty, u32 depth)
+    {
+        ir::Module *m = self->cx->m;
+        ir::Type st = m->types[ty];
+        // A name only: the module's definition of that name, if it has one.
+        u32 full = ty;
+        if (st.has_name && st.fields.count == 0) {
+            u32 n = self->named[st.name];
+            if (n != 0) full = n - 1;
+        }
+        ir::Type ft = m->types[full];
+        if (ft.kind != ir::TypeKind::Struct) return NULL;
+        string name = st.has_name ? st.name : "";
+        // Still a name only: a declaration, which a debugger completes by name.
+        if (ft.fields.count == 0 && name.size > 0) return self->fwd_decl(name);
+        u64 size = ir::SizeOf(m, full) * 8;
+        u32 align = (u32)ir::AlignOf(m, full) * 8;
+        if (depth > MEMBERS_DEPTH) return self->fwd_decl(name);
+        list<LLVMMetadataRef> members;
+        for (u32 i = 0; i < ft.fields.count; i++) {
+            ir::Field f = m->fields[ft.fields.first + i];
+            LLVMMetadataRef t = self->ty_at(f.ty, depth + 1);
+            if (t == NULL) continue;
+            members.add(LLVMDIBuilderCreateMemberType(self->di, self->cu, self->cx->c(f.name), f.name.size, self->file, 0,
+                                                      ir::SizeOf(m, f.ty) * 8, (u32)ir::AlignOf(m, f.ty) * 8,
+                                                      ir::FieldOffset(m, full, i) * 8, LLVMDIFlagZero, t));
+        }
+        LLVMMetadataRef *arr = MetadataArray(&members);
+        LLVMMetadataRef out = LLVMDIBuilderCreateStructType(self->di, self->cu, self->cx->c(name), name.size, self->file,
+                                                            0, size, align, LLVMDIFlagZero, NULL, arr,
+                                                            (u32)members.size, 0, NULL, "", 0);
+        del arr;
+        return out;
+    }
+
+    // The subprogram of defined function `fi` (`lf`), at its first line.
+    LLVMMetadataRef subprogram(Debug *self, u32 fi, LLVMValueRef lf)
+    {
+        ir::Module *m = self->cx->m;
+        ir::Function f = m->functions[fi];
+        u32 line = FirstLine(&f);
+        list<LLVMMetadataRef> sig;
+        sig.add(self->ty(m->types[f.sig].elem));
+        for (usize i = 0; i < f.params.size; i++) {
+            LLVMMetadataRef t = self->ty(f.params[i].ty);
+            if (t != NULL) sig.add(t);
+        }
+        LLVMMetadataRef *arr = MetadataArray(&sig);
+        LLVMMetadataRef st = LLVMDIBuilderCreateSubroutineType(self->di, self->file, arr, (u32)sig.size, LLVMDIFlagZero);
+        del arr;
+        bool local = f.linkage == ir::Linkage::Internal || f.linkage == ir::Linkage::Private;
+        LLVMMetadataRef sp = LLVMDIBuilderCreateFunction(self->di, self->cu, self->cx->c(f.name), f.name.size,
+                                                         self->cx->c(f.name), f.name.size, self->file, line, st,
+                                                         local ? 1 : 0, 1, line, LLVMDIFlagZero, 0);
+        LLVMSetSubprogram(lf, sp);
+        return sp;
+    }
+};
+
+private LLVMMetadataRef *MetadataArray(list<LLVMMetadataRef> *l)
+{
+    LLVMMetadataRef *a = new LLVMMetadataRef(l->size + 1);
+    for (usize i = 0; i < l->size; i++) a[i] = (*l)[i];
+    return a;
+}
+
+// sic-ir's text of a type (its Display), which keys the types made.
+static string TypeText(ir::Module *m, u32 ty)
+{
+    ir::Type t = m->types[ty];
+    ir::TypeKind k = t.kind;
+    if (k == ir::TypeKind::Void) return "void";
+    if (k == ir::TypeKind::Bool) return "i1";
+    if (k == ir::TypeKind::Int) return std::Fmt("{}{}", t.is_signed ? "i" : "u", t.bits);
+    if (k == ir::TypeKind::Float32) return "f32";
+    if (k == ir::TypeKind::Float64) return "f64";
+    if (k == ir::TypeKind::Float80) return "f80";
+    if (k == ir::TypeKind::Pointer) return TypeText(m, t.elem) + "*";
+    if (k == ir::TypeKind::Array) return std::Fmt("[{}; {}]", TypeText(m, t.elem), t.len);
+    if (k == ir::TypeKind::Struct) return t.has_name ? "struct." + t.name : "struct{..}";
+    if (k == ir::TypeKind::Union) return t.has_name ? "union." + t.name : "union{..}";
+    string s = "fn(";
+    for (u32 i = 0; i < t.params.count; i++) {
+        if (i > 0) s = s + ", ";
+        s = s + TypeText(m, (u32)m->nums[t.params.first + i]);
+    }
+    if (t.variadic) s = s + ", ...";
+    return s + ") -> " + TypeText(m, t.elem);
+}
+
+// A function's first source line (0 when it has none).
+private u32 FirstLine(ir::Function *f)
+{
+    for (usize b = 0; b < f->blocks.size; b++) {
+        ir::Block blk = f->blocks[b];
+        for (usize i = 0; i < blk.instrs.size; i++) {
+            if (blk.instrs[i].op == ir::Op::SrcLine) return (u32)blk.instrs[i].imm;
+        }
+    }
+    return 0;
+}
+
+// The compile unit for the module, with the module flags LLVM's DWARF needs.
+private void DebugInit(Cx *cx, Debug *d, bool optimized)
+{
+    ir::Module *m = cx->m;
+    d->cx = cx;
+    string path = m->has_source_file ? m->source_file : m->name;
+    // The file's name, and its directory (canonical) or the current one.
+    usize slash = path.size;
+    while (slash > 0 && path[slash - 1] != '/') slash--;
+    string name = path[slash:];
+    string dir = "";
+    if (slash > 0) {
+        dir = slash == 1 ? "/" : path[0:slash - 1];
+        char *real = realpath(cx->c(dir), NULL);
+        if (real != NULL) {
+            dir = FromC(real);
+            free(real);
+        }
+    } else {
+        char buf[4096];
+        if (getcwd(buf, 4096) != NULL) dir = FromC(buf);
+    }
+    string producer = m->has_module_producer ? m->module_producer : "sic";
+    LLVMTypeRef i32t = LLVMInt32TypeInContext(cx->ctx);
+    LLVMAddModuleFlag(cx->llmod, LLVMModuleFlagBehavior::LLVMModuleFlagBehaviorWarning, "Debug Info Version", 18,
+                      LLVMValueAsMetadata(LLVMConstInt(i32t, 3, 0)));
+    LLVMAddModuleFlag(cx->llmod, LLVMModuleFlagBehavior::LLVMModuleFlagBehaviorWarning, "Dwarf Version", 13,
+                      LLVMValueAsMetadata(LLVMConstInt(i32t, 4, 0)));
+    d->di = LLVMCreateDIBuilder(cx->llmod);
+    d->file = LLVMDIBuilderCreateFile(d->di, cx->c(name), name.size, cx->c(dir), dir.size);
+    d->cu = LLVMDIBuilderCreateCompileUnit(d->di, LLVMDWARFSourceLanguage::LLVMDWARFSourceLanguageC11, d->file,
+                                           cx->c(producer), producer.size, optimized ? 1 : 0, "", 0, 0, "", 0,
+                                           LLVMDWARFEmissionKind::LLVMDWARFEmissionFull, 0, 0, 0, "", 0, "", 0);
+    for (usize i = 0; i < m->type_defs.size; i++) d->named[m->type_defs[i].name] = m->type_defs[i].ty + 1;
+    for (usize i = 0; i < m->debug_types.size; i++) d->named[m->debug_types[i].name] = m->debug_types[i].ty + 1;
+}

@@ -100,6 +100,9 @@ private struct Cx {
     list<LLVMValueRef> globals;  // by global index
     list<u64> cbufs;             // the C strings made for LLVM, freed at the end
     string error;
+    // `-g` (debug.sic).
+    bool has_debug;
+    Debug dbg;
 
     // `s` NUL-terminated, for LLVM-C (kept until the module is done).
     char *c(Cx *self, string s)
@@ -989,6 +992,11 @@ Object Compile(string sir, Options *o, string features, string stack_guard, stri
     LLVMDisposeTargetData(td);
     cx.builder = LLVMCreateBuilderInContext(cx.ctx);
     defer LLVMDisposeBuilder(cx.builder);
+    if (o->debug_info) {
+        cx.has_debug = true;
+        DebugInit(&cx, &cx.dbg, o->opt != 0);
+    }
+    defer { if (cx.has_debug) LLVMDisposeDIBuilder(cx.dbg.di); }
 
     cx.live = ir::LiveItems(&m);
     for (usize i = 0; i < m.functions.size; i++) cx.funcs.add(NULL);
@@ -1033,6 +1041,7 @@ Object Compile(string sir, Options *o, string features, string stack_guard, stri
     }
     if (asm_text.size > 0) LLVMSetModuleInlineAsm2(cx.llmod, cx.c(asm_text), asm_text.size);
     if (!o->pic || o->pie) AssumeLocal(cx.llmod, o->pic);
+    if (cx.has_debug) LLVMDIBuilderFinalize(cx.dbg.di);
 
     char *verr = NULL;
     if (LLVMVerifyModule(cx.llmod, LLVMVerifierFailureAction::LLVMReturnStatusAction, &verr) != 0)

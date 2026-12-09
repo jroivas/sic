@@ -1,6 +1,6 @@
 // One function's IR as LLVM instructions: sic-llvm's func.rs, call for call.
-// SIMD (`Simd`, `VecMoveMask`) is simd.sic's and DWARF debug.sic's (steps 6
-// and 5 of sic/design/llvm.md).
+// SIMD (`Simd`, `VecMoveMask`) is simd.sic's (step 6 of sic/design/llvm.md);
+// the DWARF types and the compile unit are debug.sic's.
 module llvm;
 
 import std;
@@ -99,6 +99,48 @@ private struct Fx {
     list<LLVMTypeRef> slots;
     // Each VLA's saved stack pointer slot, by its VlaAlloc's dest.
     list<LLVMValueRef> vla_saves;
+    // `-g`: the function's subprogram, and the parameters declared so far.
+    LLVMMetadataRef scope;
+    u32 params_seen;
+
+    // `-g`: a call needs a location; before the first line mark it takes the
+    // function's first line.
+    void ensure_location(Fx *self)
+    {
+        if (!self->cx->has_debug || self->scope == NULL) return;
+        if (LLVMGetCurrentDebugLocation2(self->b()) == NULL) {
+            LLVMMetadataRef loc = LLVMDIBuilderCreateDebugLocation(self->cx->ctx, FirstLine(&self->f), 0, self->scope, NULL);
+            LLVMSetCurrentDebugLocation2(self->b(), loc);
+        }
+    }
+
+    // `-g`: the variable `name` of `ty` at the stack slot `slot`. One the IR
+    // passes took out of memory (no slot left) is not described.
+    void declare_var(Fx *self, string name, u32 ty, u32 slot, bool is_param)
+    {
+        Cx *cx = self->cx;
+        if (!cx->has_debug || self->scope == NULL) return;
+        if (is_param) self->params_seen++;
+        LLVMValueRef p = self->get(slot);
+        if (p == NULL || !IsPtrT(LLVMTypeOf(p))) return;
+        LLVMMetadataRef t = cx->dbg.ty(ty);
+        if (t == NULL) return;
+        LLVMBasicBlockRef block = LLVMGetInsertBlock(self->b());
+        if (block == NULL) return;
+        LLVMMetadataRef loc = LLVMGetCurrentDebugLocation2(self->b());
+        if (loc == NULL) loc = LLVMDIBuilderCreateDebugLocation(cx->ctx, 0, 0, self->scope, NULL);
+        u32 line = LLVMDILocationGetLine(loc);
+        Debug *d = &cx->dbg;
+        LLVMMetadataRef var = NULL;
+        if (is_param)
+            var = LLVMDIBuilderCreateParameterVariable(d->di, self->scope, cx->c(name), name.size, self->params_seen,
+                                                       d->file, line, t, 1, LLVMDIFlagZero);
+        else
+            var = LLVMDIBuilderCreateAutoVariable(d->di, self->scope, cx->c(name), name.size, d->file, line, t, 1,
+                                                  LLVMDIFlagZero, 0);
+        LLVMMetadataRef expr = LLVMDIBuilderCreateExpression(d->di, NULL, 0);
+        LLVMDIBuilderInsertDeclareRecordAtEnd(d->di, p, var, expr, loc, block);
+    }
 
     LLVMBuilderRef b(Fx *self) { return self->cx->builder; }
 
@@ -471,9 +513,16 @@ private struct Fx {
         Cx *cx = self->cx;
         LLVMBuilderRef b = self->b();
         ir::Op op = in.op;
-        if (op == ir::Op::Alloca || op == ir::Op::VaEnd || op == ir::Op::SrcLine || op == ir::Op::DbgVar) {
-            // Stack objects are made at entry; lines and variables are -g's
-            // (debug.sic).
+        if (op == ir::Op::Call || op == ir::Op::CallIndirect || op == ir::Op::InlineAsm) self->ensure_location();
+        // Stack objects are made at entry.
+        if (op == ir::Op::Alloca || op == ir::Op::VaEnd) return;
+        if (op == ir::Op::SrcLine) {
+            if (cx->has_debug && self->scope != NULL)
+                LLVMSetCurrentDebugLocation2(b, LLVMDIBuilderCreateDebugLocation(cx->ctx, (u32)in.imm, 0, self->scope, NULL));
+            return;
+        }
+        if (op == ir::Op::DbgVar) {
+            self->declare_var(cx->m->strings[in.str], in.ty, (u32)in.imm, (in.flags & ir::IS_PARAM) != 0);
             return;
         }
         if (op == ir::Op::Load || op == ir::Op::LoadReadonly || op == ir::Op::VolatileLoad) {
@@ -1333,6 +1382,10 @@ private void EmitFunction(Cx *cx, u32 fi)
         fx.blocks[id] = LLVMAppendBasicBlockInContext(cx->ctx, fx.lf, "");
     }
     fx.vt = ir::ValueTypesOf(cx->m, fi);
+    // `-g`: the subprogram, and its first line for what comes before a line
+    // mark (LLVM wants a location on every call in a function with debug
+    // information).
+    if (cx->has_debug) fx.scope = cx->dbg.subprogram(fi, fx.lf);
     if (!cx->o->sse && UsesFloat(&fx)) {
         cx->error = std::Fmt("function '{}' uses floating-point or vector values, but SSE is disabled (-mno-sse)", f.name);
         return;
@@ -1372,4 +1425,5 @@ private void EmitFunction(Cx *cx, u32 fi)
     }
     LLVMPositionBuilderAtEnd(cx->builder, fx.entry);
     LLVMBuildBr(cx->builder, fx.blocks[f.blocks[0].id]);
+    if (cx->has_debug) LLVMSetCurrentDebugLocation2(cx->builder, NULL);
 }

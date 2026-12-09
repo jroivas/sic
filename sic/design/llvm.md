@@ -266,6 +266,11 @@ covers before the next.
    - **Found on the way:** `-g0` didn't turn debug information off in
      siccomp (fixed for 0.3.4).
 5. **debug.sic:** `-g` matches.
+   **Done (2026-12-09):** with `-g` at `-O0`, `-O1` and `-O2`, every
+   module and object but the SIMD ones is the same as sic-llvm's, and the
+   module tests pass through the SIC back end (154/154). The type cache is
+   keyed as sic-llvm's, by sic-ir's text of a type (`TypeText`), so types
+   sharing a text share an entry there too.
 6. **simd.sic:** tests/intrin and the SIMD compile tests match.
 7. **Everything:** `-m32`, the module tests, SQLite, objects, check.sh with
    `+llvm`. Then your QEMU and kernel builds, and after those, `llvm`
