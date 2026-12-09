@@ -240,6 +240,19 @@ covers before the next.
      declarations, globals, ctors, flags, asm, `.ident`;
    - `diff-llvm.sh`.
    At this point, tests made only of globals and declarations already match.
+   **Done (2026-12-09):** `sic/llvm/llvm.sic` (lib.rs and types.rs);
+   franken's `SicLlvm` (src/llvm.rs), with `SIC_PARTS=+llvm`; the part is
+   built with the LLVM back end only. The module level is the same as
+   sic-llvm's on all 923 files of `sic/tests/diff-llvm.sh` (`DECLS=1`:
+   bodies left out) at `-O0` and `-O2`, non-PIC, and with the kernel's
+   code model and mitigations. A function's body is `unreachable` until
+   step 4. Notes:
+   - **`Options` holds scalars only:** `--emit-crate` can't set a struct's
+     string fields from Rust, so `Compile` takes the five strings as
+     parameters, and franken builds `Options` zeroed.
+   - **No list data pointer:** a SIC list gives no pointer to its elements,
+     so arrays for LLVM-C are copied out (`TypeArray`, `ValueArray`). A
+     language gap for PLAN.md.
 4. **func.sic and types.sic:** instructions, terminators, calls and ABI
    signatures, va_arg, atomics, inline asm, `long double`. The compile tests
    match at `-O0` and `-O2`.

@@ -1,0 +1,1082 @@
+// The LLVM back end in SIC (sic/design/llvm.md): a module's `.sir` to an
+// object file (or `-S` text), through LLVM-C (llvmc.sic). A port of siccomp's
+// sic-llvm, call for call, so the LLVM module is the same: `SIC_DUMP_LLVM`
+// prints it before the passes, and sic/tests/diff-llvm.sh compares the two.
+// This file is sic-llvm's lib.rs and types.rs: the target machine, the
+// declarations, the globals and the module's attributes. The function bodies
+// are step 4 (each is `unreachable` until then).
+module llvm;
+
+import std;
+import ir;
+
+extern char *getenv(const char *name);
+extern usize strlen(const char *s);
+
+// sic_ir::BackendOptions and its Mitigations, flattened for --emit-crate: the
+// scalars (Rust builds it zeroed and sets them); the strings are Compile's
+// parameters.
+struct Options {
+    u32 ptr_size;
+    u32 opt;                     // 0 none, 1 basic (-O1), 2 speed, 3 size
+    bool debug_info;
+    bool pic;
+    bool pie;
+    bool assembly;               // -S: assembler text
+    bool function_sections;
+    bool sse;
+    bool x87;
+    bool no_text_data;           // -mcmodel=kernel
+    bool no_red_zone;
+    i64 function_align;          // -1: the back end's choice
+    bool return_thunk;
+    bool retpoline;
+    bool retpoline_external;
+    bool indirect_branch_cs_prefix;
+    bool harden_sls_ret;
+    bool harden_sls_ijmp;
+    u32 stack_protector;         // 0 none, 1 on, 2 strong, 3 all
+    bool has_stack_guard;
+    bool has_stack_guard_reg;
+    bool has_stack_guard_symbol;
+    bool has_stack_guard_offset;
+    i64 stack_guard_offset;
+    bool has_patchable_entry;
+    u32 patchable_n;
+    u32 patchable_prefix;
+    bool cf_branch;
+    bool cf_return;
+    bool has_zero_call_used_regs;
+    bool has_stack_alignment;
+    u32 stack_alignment;
+};
+
+// What Compile made: `size` bytes at `data`, or an error (and no bytes).
+struct Object {
+    usize size;
+    u8 *data;
+    string error;
+};
+
+static const u32 ATTR_FUNCTION = 0xFFFFFFFF;   // LLVMAttributeFunctionIndex
+static const u32 ATTR_RETURN = 0;              // LLVMAttributeReturnIndex
+
+// Functions that return twice: a caller must not keep state in registers or
+// reuse stack slots across them.
+static const string RETURNS_TWICE = " setjmp _setjmp __sigsetjmp sigsetjmp vfork ";
+
+// An LLVM function's parameters as the ABI lays them out: their types, and
+// the attributes on each (`param` is the index).
+private struct Abi {
+    list<LLVMTypeRef> types;
+    list<LLVMAttributeRef> attrs;
+    list<u32> attr_param;
+};
+
+// A global's initializer in pieces: bytes [start, end), or a pointer.
+private struct Piece {
+    bool is_reloc;
+    u64 start;
+    u64 end;
+    u32 reloc;                   // index in Module.relocs
+};
+
+// What everything emitted for one module shares.
+private struct Cx {
+    LLVMContextRef ctx;
+    LLVMModuleRef llmod;
+    LLVMBuilderRef builder;
+    ir::Module *m;
+    Options *o;
+    ir::Live live;
+    // Compile's string options.
+    string features;             // GCC's names, comma-separated
+    string stack_guard;
+    string stack_guard_reg;
+    string stack_guard_symbol;
+    string zero_call_used_regs;
+    list<LLVMValueRef> funcs;    // by function index; NULL: not emitted
+    list<LLVMValueRef> externs;  // by extern index
+    list<LLVMValueRef> globals;  // by global index
+    list<u64> cbufs;             // the C strings made for LLVM, freed at the end
+    string error;
+
+    // `s` NUL-terminated, for LLVM-C (kept until the module is done).
+    char *c(Cx *self, string s)
+    {
+        u8 *p = new u8(s.size + 1);
+        for (usize i = 0; i < s.size; i++) p[i] = s[i];
+        p[s.size] = 0;
+        self->cbufs.add((u64)p);
+        return (char *)p;
+    }
+
+    void free_cstrs(Cx *self)
+    {
+        for (usize i = 0; i < self->cbufs.size; i++) {
+            u8 *p = (u8 *)self->cbufs[i];
+            del p;
+        }
+    }
+
+    LLVMAttributeRef enum_attr(Cx *self, string name, u64 val)
+    {
+        return LLVMCreateEnumAttribute(self->ctx, LLVMGetEnumAttributeKindForName(self->c(name), name.size), val);
+    }
+
+    LLVMAttributeRef string_attr(Cx *self, string key, string val)
+    {
+        return LLVMCreateStringAttribute(self->ctx, self->c(key), (u32)key.size, self->c(val), (u32)val.size);
+    }
+
+    // ── Types (sic-llvm types.rs) ───────────────────────────────────────────
+
+    LLVMTypeRef ptr(Cx *self) { return LLVMPointerTypeInContext(self->ctx, 0); }
+
+    LLVMTypeRef int_type(Cx *self, u32 bits) { return LLVMIntTypeInContext(self->ctx, bits); }
+
+    // The type of a value of IR type `ty`. An aggregate flows as a pointer; a
+    // `long double` is an `x86_fp80`.
+    LLVMTypeRef value_type(Cx *self, u32 ty)
+    {
+        ir::Type t = self->m->types[ty];
+        ir::TypeKind k = t.kind;
+        if (k == ir::TypeKind::Void) return LLVMInt32TypeInContext(self->ctx);
+        if (k == ir::TypeKind::Bool) return LLVMInt8TypeInContext(self->ctx);
+        if (k == ir::TypeKind::Int) {
+            if (t.bits >= 1 && t.bits <= 8) return LLVMInt8TypeInContext(self->ctx);
+            if (t.bits >= 9 && t.bits <= 16) return LLVMInt16TypeInContext(self->ctx);
+            if (t.bits >= 17 && t.bits <= 32) return LLVMInt32TypeInContext(self->ctx);
+            if (t.bits >= 65 && t.bits <= 128) return LLVMIntTypeInContext(self->ctx, 128);
+            return LLVMInt64TypeInContext(self->ctx);
+        }
+        if (k == ir::TypeKind::Float32) return LLVMFloatTypeInContext(self->ctx);
+        if (k == ir::TypeKind::Float64) return LLVMDoubleTypeInContext(self->ctx);
+        if (k == ir::TypeKind::Float80) return LLVMX86FP80TypeInContext(self->ctx);
+        return self->ptr();
+    }
+
+    // A 128-bit SIMD array (sic-ir's `simd128`) as a vector, else NULL.
+    LLVMTypeRef vector_type(Cx *self, u32 ty)
+    {
+        ir::Type t = self->m->types[ty];
+        if (t.kind != ir::TypeKind::Array) return NULL;
+        ir::Type e = self->m->types[t.elem];
+        u64 lane = 0;
+        LLVMTypeRef et = NULL;
+        if (e.kind == ir::TypeKind::Int && (e.bits == 8 || e.bits == 16 || e.bits == 32 || e.bits == 64)) {
+            lane = e.bits;
+            et = self->int_type(e.bits);
+        } else if (e.kind == ir::TypeKind::Float32) {
+            lane = 32;
+            et = LLVMFloatTypeInContext(self->ctx);
+        } else if (e.kind == ir::TypeKind::Float64) {
+            lane = 64;
+            et = LLVMDoubleTypeInContext(self->ctx);
+        } else {
+            return NULL;
+        }
+        if (lane * t.len != 128) return NULL;
+        return LLVMVectorType(et, (u32)t.len);
+    }
+
+    // `value_type`, but a 128-bit SIMD array is a vector.
+    LLVMTypeRef operand_type(Cx *self, u32 ty)
+    {
+        LLVMTypeRef v = self->vector_type(ty);
+        return v != NULL ? v : self->value_type(ty);
+    }
+
+    LLVMTypeRef chunk_type(Cx *self, ir::Chunk c)
+    {
+        if (c.cls == ir::RegClass::Int) return LLVMInt64TypeInContext(self->ctx);
+        if (c.bytes <= 4) return LLVMFloatTypeInContext(self->ctx);
+        return LLVMDoubleTypeInContext(self->ctx);
+    }
+
+    // What a function returns at the C ABI, or NULL: a small aggregate as its
+    // eightbytes; a MEMORY aggregate has the hidden pointer instead.
+    LLVMTypeRef return_type(Cx *self, u32 ret, u8 cc)
+    {
+        if (cc == ir::CC_SYSV && ir::RetInX87Pair(self->m, ret)) {
+            LLVMTypeRef f = LLVMX86FP80TypeInContext(self->ctx);
+            LLVMTypeRef pair[2] = { f, f };
+            return LLVMStructTypeInContext(self->ctx, pair, 2, 0);
+        }
+        ir::TypeKind k = self->m->types[ret].kind;
+        if (k == ir::TypeKind::Struct || k == ir::TypeKind::Union) {
+            ir::AggClass a = ir::ClassifyRet(self->m, ret, cc);
+            if (a.memory) return NULL;
+            if (a.n == 1) return self->chunk_type(a.chunks[0]);
+            LLVMTypeRef f[2] = { self->chunk_type(a.chunks[0]), self->chunk_type(a.chunks[1]) };
+            return LLVMStructTypeInContext(self->ctx, f, a.n, 0);
+        }
+        if (k == ir::TypeKind::Array || k == ir::TypeKind::Void) return NULL;
+        if (k == ir::TypeKind::Float80) return LLVMX86FP80TypeInContext(self->ctx);
+        return self->value_type(ret);
+    }
+
+    // A narrow integer is extended to 32 bits at the boundary (SysV, gcc);
+    // Microsoft x64 leaves the upper bits undefined. NULL: no attribute.
+    LLVMAttributeRef ext_attr(Cx *self, u32 ty, u8 cc)
+    {
+        if (cc == ir::CC_WIN64) return NULL;
+        ir::Type t = self->m->types[ty];
+        if (t.kind == ir::TypeKind::Bool) return self->enum_attr("zeroext", 0);
+        if (t.kind == ir::TypeKind::Int && t.bits < 32)
+            return self->enum_attr(t.is_signed ? "signext" : "zeroext", 0);
+        return NULL;
+    }
+
+    // A by-value stack block: stack slots (8 bytes, 4 on i386), and what the
+    // type asks beyond that.
+    void byval_attrs(Cx *self, Abi *abi, u32 param, u32 size, u32 align)
+    {
+        u32 slot = self->o->ptr_size;
+        LLVMTypeRef block = LLVMArrayType(LLVMInt8TypeInContext(self->ctx), (size + slot - 1) & ~(slot - 1));
+        abi->attrs.add(LLVMCreateTypeAttribute(self->ctx, LLVMGetEnumAttributeKindForName("byval", 5), block));
+        abi->attr_param.add(param);
+        abi->attrs.add(self->enum_attr("align", align > slot ? align : slot));
+        abi->attr_param.add(param);
+    }
+
+    // The hidden result pointer of an aggregate returned in memory is `sret`.
+    LLVMAttributeRef sret_attr(Cx *self, u32 ret, u8 cc)
+    {
+        ir::TypeKind k = self->m->types[ret].kind;
+        if ((k != ir::TypeKind::Struct && k != ir::TypeKind::Union) || !ir::RetInMemoryCc(self->m, ret, cc))
+            return NULL;
+        u64 size = ir::SizeOf(self->m, ret);
+        LLVMTypeRef block = LLVMArrayType(LLVMInt8TypeInContext(self->ctx), (u32)(size > 0 ? size : 1));
+        return LLVMCreateTypeAttribute(self->ctx, LLVMGetEnumAttributeKindForName("sret", 4), block);
+    }
+
+    // The LLVM parameters of one IR parameter, with their attributes.
+    void param_abi(Cx *self, Abi *abi, u32 ty, ir::ParamPass pass, u8 cc)
+    {
+        u32 at = (u32)abi->types.size;
+        ir::PassKind k = pass.kind;
+        if (k == ir::PassKind::Scalar) {
+            abi->types.add(self->value_type(ty));
+            LLVMAttributeRef x = self->ext_attr(ty, cc);
+            if (x != NULL) {
+                abi->attrs.add(x);
+                abi->attr_param.add(at);
+            }
+        } else if (k == ir::PassKind::ByRef) {
+            abi->types.add(self->ptr());
+        } else if (k == ir::PassKind::Direct) {
+            for (u32 i = 0; i < pass.n; i++) abi->types.add(self->chunk_type(pass.chunks[i]));
+        } else if (k == ir::PassKind::ByValStack) {
+            abi->types.add(self->ptr());
+            self->byval_attrs(abi, at, pass.size, pass.align);
+        } else {
+            abi->types.add(LLVMX86FP80TypeInContext(self->ctx));
+        }
+    }
+
+    // The function type of `ret` with these (ABI-expanded) parameters.
+    LLVMTypeRef fn_type(Cx *self, u32 ret, list<LLVMTypeRef> *params, bool variadic, u8 cc)
+    {
+        LLVMTypeRef r = self->return_type(ret, cc);
+        if (r == NULL) r = LLVMVoidTypeInContext(self->ctx);
+        LLVMTypeRef *p = TypeArray(params);
+        LLVMTypeRef t = LLVMFunctionType(r, p, (u32)params->size, variadic ? 1 : 0);
+        del p;
+        return t;
+    }
+
+    // Function `name` of signature `sig` (a Function type), with `linkage`
+    // unless `set_linkage` is false (an extern).
+    LLVMValueRef declare(Cx *self, string name, u32 sig, bool set_linkage, LLVMLinkage linkage)
+    {
+        ir::Type s = self->m->types[sig];
+        Abi abi;
+        ir::ArgRegs regs = ir::NewArgRegs(self->o->ptr_size, s.cc);
+        for (u32 i = 0; i < s.params.count; i++) {
+            u32 pt = (u32)self->m->nums[s.params.first + i];
+            if (self->m->types[pt].kind == ir::TypeKind::Void) continue;
+            self->param_abi(&abi, pt, regs.next(self->m, pt), s.cc);
+        }
+        LLVMValueRef f = LLVMAddFunction(self->llmod, self->c(name), self->fn_type(s.elem, &abi.types, s.variadic, s.cc));
+        if (set_linkage) LLVMSetLinkage(f, linkage);
+        for (usize i = 0; i < abi.attrs.size; i++)
+            LLVMAddAttributeAtIndex(f, abi.attr_param[i] + 1, abi.attrs[i]);
+        LLVMAttributeRef x = self->ext_attr(s.elem, s.cc);
+        if (x != NULL) LLVMAddAttributeAtIndex(f, ATTR_RETURN, x);
+        LLVMAttributeRef sr = self->sret_attr(s.elem, s.cc);
+        if (sr != NULL) LLVMAddAttributeAtIndex(f, 1, sr);
+        // Microsoft x64 is LLVM's `win64cc` (79).
+        if (s.cc == ir::CC_WIN64) LLVMSetFunctionCallConv(f, 79);
+        return f;
+    }
+}
+
+// A list's elements as a C array, for LLVM-C (a list gives no pointer to its
+// storage). The caller dels it.
+static LLVMTypeRef *TypeArray(list<LLVMTypeRef> *l)
+{
+    LLVMTypeRef *a = new LLVMTypeRef(l->size + 1);
+    for (usize i = 0; i < l->size; i++) a[i] = (*l)[i];
+    return a;
+}
+
+static LLVMValueRef *ValueArray(list<LLVMValueRef> *l)
+{
+    LLVMValueRef *a = new LLVMValueRef(l->size + 1);
+    for (usize i = 0; i < l->size; i++) a[i] = (*l)[i];
+    return a;
+}
+
+static bool InList(list<string> *l, string s)
+{
+    for (usize i = 0; i < l->size; i++) {
+        if ((*l)[i] == s) return true;
+    }
+    return false;
+}
+
+// The `b` of pair `a` in `l`, and whether there is one.
+static bool PairValue(list<ir::Pair> *l, string a, string *b)
+{
+    for (usize i = 0; i < l->size; i++) {
+        if ((*l)[i].a == a) {
+            *b = (*l)[i].b;
+            return true;
+        }
+    }
+    return false;
+}
+
+static LLVMLinkage FnLinkage(ir::Linkage l)
+{
+    if (l == ir::Linkage::Internal || l == ir::Linkage::Private) return LLVMLinkage::LLVMInternalLinkage;
+    if (l == ir::Linkage::Weak) return LLVMLinkage::LLVMWeakAnyLinkage;
+    return LLVMLinkage::LLVMExternalLinkage;
+}
+
+// The target features: `-m…`'s, and the mitigations'.
+static string TargetFeatures(Options *o, string features)
+{
+    list<string> f;
+    usize at = 0;
+    while (at < features.size) {
+        usize end = at;
+        while (end < features.size && features[end] != ',') end++;
+        if (end > at) f.add("+" + features[at:end]);
+        at = end + 1;
+    }
+    if (!o->sse) {
+        f.add("-mmx");
+        f.add("-sse");
+        f.add("-sse2");
+    }
+    if (!o->x87) f.add("-x87");
+    if (o->retpoline || o->retpoline_external) {
+        f.add("+retpoline-indirect-calls");
+        f.add("+retpoline-indirect-branches");
+    }
+    if (o->retpoline_external) f.add("+retpoline-external-thunk");
+    if (o->harden_sls_ret) f.add("+harden-sls-ret");
+    if (o->harden_sls_ijmp) f.add("+harden-sls-ijmp");
+    string out = "";
+    for (usize i = 0; i < f.size; i++) out = i == 0 ? f[i] : out + "," + f[i];
+    return out;
+}
+
+// GCC's `target("…")` as LLVM's: `arch=` is the CPU, `no-x` is `-x`, any
+// other item `+x`; `tune=` and `fpmath=` don't change the code that may run.
+static string GccTarget(string t, string *cpu)
+{
+    string out = "";
+    usize at = 0;
+    while (at <= t.size) {
+        usize end = at;
+        while (end < t.size && t[end] != ',') end++;
+        string item = t[at:end];
+        usize a = 0;
+        usize b = item.size;
+        while (a < b && (item[a] == ' ' || item[a] == '\t' || item[a] == '\n')) a++;
+        while (b > a && (item[b - 1] == ' ' || item[b - 1] == '\t' || item[b - 1] == '\n')) b--;
+        item = item[a:b];
+        at = end + 1;
+        if (item.size == 0) continue;
+        string f = "";
+        if (item.size > 5 && item[0:5] == "arch=") {
+            *cpu = item[5:];
+            continue;
+        }
+        if ((item.size >= 5 && item[0:5] == "tune=") || (item.size >= 7 && item[0:7] == "fpmath=") || item == "default")
+            continue;
+        if (item.size > 3 && item[0:3] == "no-") f = "-" + item[3:];
+        else f = "+" + item;
+        out = out.size == 0 ? f : out + "," + f;
+    }
+    return out;
+}
+
+// The module-wide part of the mitigations, as LLVM's module flags (clang's).
+static void MitigationFlags(Cx *cx)
+{
+    Options *o = cx->o;
+    LLVMTypeRef i32t = LLVMInt32TypeInContext(cx->ctx);
+    if (o->indirect_branch_cs_prefix) IntFlag(cx, i32t, "indirect_branch_cs_prefix", 1);
+    if (o->cf_branch) IntFlag(cx, i32t, "cf-protection-branch", 1);
+    if (o->cf_return) IntFlag(cx, i32t, "cf-protection-return", 1);
+    if (o->has_stack_guard) TextFlag(cx, "stack-protector-guard", cx->stack_guard);
+    if (o->has_stack_guard_reg) TextFlag(cx, "stack-protector-guard-reg", cx->stack_guard_reg);
+    if (o->has_stack_guard_symbol) TextFlag(cx, "stack-protector-guard-symbol", cx->stack_guard_symbol);
+    if (o->has_stack_guard_offset) IntFlag(cx, i32t, "stack-protector-guard-offset", (u64)o->stack_guard_offset);
+    if (o->has_stack_alignment) IntFlag(cx, i32t, "override-stack-alignment", o->stack_alignment);
+}
+
+static void IntFlag(Cx *cx, LLVMTypeRef i32t, string key, u64 v)
+{
+    LLVMMetadataRef md = LLVMValueAsMetadata(LLVMConstInt(i32t, v, 0));
+    LLVMAddModuleFlag(cx->llmod, LLVMModuleFlagBehavior::LLVMModuleFlagBehaviorOverride, cx->c(key), key.size, md);
+}
+
+static void TextFlag(Cx *cx, string key, string v)
+{
+    LLVMMetadataRef md = LLVMMDStringInContext2(cx->ctx, cx->c(v), v.size);
+    LLVMAddModuleFlag(cx->llmod, LLVMModuleFlagBehavior::LLVMModuleFlagBehaviorError, cx->c(key), key.size, md);
+}
+
+// Non-PIC code (`-fno-PIE`, `-mcmodel=kernel`): every symbol is within reach.
+// LLVM goes through the GOT unless a symbol is `dso_local`, and its C API has
+// no setter; giving a symbol non-default visibility sets the flag, which then
+// stays (an external weak one only while it is not weak). A thread-local
+// symbol keeps its TLS access, an intrinsic is no symbol. In a PIE
+// (`definitions_only`) only the definitions are.
+static void MarkLocal(LLVMValueRef g, bool definitions_only)
+{
+    LLVMVisibility vis = LLVMGetVisibility(g);
+    LLVMLinkage lk = LLVMGetLinkage(g);
+    if (lk == LLVMLinkage::LLVMInternalLinkage || lk == LLVMLinkage::LLVMPrivateLinkage) return;
+    if (definitions_only && (LLVMIsDeclaration(g) != 0 || lk == LLVMLinkage::LLVMExternalWeakLinkage)) return;
+    if (lk == LLVMLinkage::LLVMExternalWeakLinkage) LLVMSetLinkage(g, LLVMLinkage::LLVMExternalLinkage);
+    LLVMSetVisibility(g, LLVMVisibility::LLVMHiddenVisibility);
+    LLVMSetVisibility(g, vis);
+    LLVMSetLinkage(g, lk);
+}
+
+static void AssumeLocal(LLVMModuleRef lm, bool definitions_only)
+{
+    for (LLVMValueRef f = LLVMGetFirstFunction(lm); f != NULL; f = LLVMGetNextFunction(f)) {
+        usize n = 0;
+        const char *name = LLVMGetValueName2(f, &n);
+        bool intrinsic = n >= 5 && name[0] == 'l' && name[1] == 'l' && name[2] == 'v' && name[3] == 'm' && name[4] == '.';
+        if (!intrinsic) MarkLocal(f, definitions_only);
+    }
+    for (LLVMValueRef g = LLVMGetFirstGlobal(lm); g != NULL; g = LLVMGetNextGlobal(g)) {
+        if (LLVMIsThreadLocal(g) == 0) MarkLocal(g, definitions_only);
+    }
+}
+
+static string FromC(const char *s)
+{
+    if (s == NULL) return "";
+    return string.create((u8 *)s, strlen(s)).dup;
+}
+
+// LLVM's message `s` as a string, disposed.
+static string Message(char *s)
+{
+    string out = FromC(s);
+    if (s != NULL) LLVMDisposeMessage(s);
+    return out;
+}
+
+// ── Declarations ────────────────────────────────────────────────────────────
+
+static void DeclareFunctions(Cx *cx, string *asm_text)
+{
+    ir::Module *m = cx->m;
+    Options *o = cx->o;
+    for (u32 i = 0; i < (u32)m->functions.size; i++) {
+        ir::Function f = m->functions[i];
+        if (f.linkage == ir::Linkage::Internal && !cx->live.funcs[i]) continue;
+        LLVMValueRef lf = cx->declare(f.name, f.sig, true, FnLinkage(f.linkage));
+        LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->enum_attr("nounwind", 0));
+        LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->string_attr("frame-pointer", "all"));
+        if (o->no_red_zone) LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->enum_attr("noredzone", 0));
+        if (f.noinline) LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->enum_attr("noinline", 0));
+        // As clang's -fno-delete-null-pointer-checks: sic does not optimize on
+        // undefined behavior.
+        LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->enum_attr("null_pointer_is_valid", 0));
+        if (InList(&m->noreturn, f.name)) LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->enum_attr("noreturn", 0));
+        if (f.always_inline) LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->enum_attr("alwaysinline", 0));
+        // The per-function part of the mitigations (clang's attributes).
+        if (o->return_thunk) LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->enum_attr("fn_ret_thunk_extern", 0));
+        if (!InList(&m->no_stack_protector, f.name)) {
+            if (o->stack_protector == 1) LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->enum_attr("ssp", 0));
+            else if (o->stack_protector == 2) LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->enum_attr("sspstrong", 0));
+            else if (o->stack_protector == 3) LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->enum_attr("sspreq", 0));
+        }
+        // `patchable_function_entry(N, M)` over the option.
+        bool has_patch = o->has_patchable_entry;
+        u32 pn = o->patchable_n;
+        u32 pp = o->patchable_prefix;
+        for (usize j = 0; j < m->patchable_entry.size; j++) {
+            if (m->patchable_entry[j].name == f.name) {
+                has_patch = true;
+                pn = m->patchable_entry[j].a;
+                pp = m->patchable_entry[j].b;
+                break;
+            }
+        }
+        if (has_patch && pn > 0) {
+            u32 before = pp < pn ? pp : pn;
+            LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->string_attr("patchable-function-entry", std::Fmt("{}", pn - before)));
+            if (pp > 0) LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->string_attr("patchable-function-prefix", std::Fmt("{}", pp)));
+        }
+        if (o->has_zero_call_used_regs)
+            LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->string_attr("zero-call-used-regs", cx->zero_call_used_regs));
+        // `target("avx2")`: this function's features over the module's.
+        string t = "";
+        if (PairValue(&m->fn_targets, f.name, &t)) {
+            string cpu = "";
+            string extra = GccTarget(t, &cpu);
+            string base = TargetFeatures(o, cx->features);
+            string features = base;
+            if (extra.size > 0) features = base.size > 0 ? base + "," + extra : extra;
+            LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->string_attr("target-features", features));
+            if (cpu.size > 0) LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->string_attr("target-cpu", cpu));
+        }
+        string sec = "";
+        if (PairValue(&m->fn_sections, f.name, &sec)) LLVMSetSection(lf, cx->c(sec));
+        else if (o->function_sections) LLVMSetSection(lf, cx->c(".text." + f.name));
+        // `-falign-functions=N` (LLVM's own default is 16).
+        if (o->function_align >= 0) LLVMSetAlignment(lf, (u32)o->function_align);
+        if (InList(&m->hidden_symbols, f.name) && LLVMGetLinkage(lf) != LLVMLinkage::LLVMInternalLinkage)
+            LLVMSetVisibility(lf, LLVMVisibility::LLVMHiddenVisibility);
+        cx->funcs[i] = lf;
+    }
+    for (u32 i = 0; i < (u32)m->externs.size; i++) {
+        if (!cx->live.externs[i]) continue;
+        ir::Extern e = m->externs[i];
+        // A recognised inline-asm template is a call of a helper whose machine
+        // code is known: local to the object.
+        string code = ir::AsmHelperCode(e.name);
+        if (code.size > 0) {
+            if (o->ptr_size == 4) {
+                cx->error = "inline assembly is not supported with -m32 yet";
+                return;
+            }
+            string bytes = "";
+            for (usize j = 0; j < code.size; j++)
+                bytes = j == 0 ? std::Fmt("{}", (u8)code[j]) : bytes + std::Fmt(",{}", (u8)code[j]);
+            *asm_text = *asm_text + std::Fmt(".pushsection .text.{},\"ax\",@progbits\n.p2align 4\n.type {},@function\n{}:\n.byte {}\n.popsection\n",
+                                             e.name, e.name, e.name, bytes);
+        }
+        LLVMValueRef lf = LLVMGetNamedFunction(cx->llmod, cx->c(e.name));
+        if (lf == NULL) lf = cx->declare(e.name, e.sig, false, LLVMLinkage::LLVMExternalLinkage);
+        if (InList(&m->weak_externs, e.name)) LLVMSetLinkage(lf, LLVMLinkage::LLVMExternalWeakLinkage);
+        if (InList(&m->hidden_symbols, e.name) && LLVMGetLinkage(lf) != LLVMLinkage::LLVMInternalLinkage)
+            LLVMSetVisibility(lf, LLVMVisibility::LLVMHiddenVisibility);
+        if (RETURNS_TWICE.contains(" " + e.name + " "))
+            LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->enum_attr("returns_twice", 0));
+        if (InList(&m->noreturn, e.name)) LLVMAddAttributeAtIndex(lf, ATTR_FUNCTION, cx->enum_attr("noreturn", 0));
+        cx->externs[i] = lf;
+    }
+}
+
+// The pieces of `size` bytes of constant `c` (its relocations: the last of
+// several at one offset, in offset order).
+static list<Piece> Pieces(Cx *cx, ir::Const c, u64 size)
+{
+    list<Piece> out;
+    list<u64> offs;
+    list<u32> which;
+    for (u32 i = 0; i < c.relocs.count; i++) {
+        u32 ri = c.relocs.first + i;
+        u64 off = cx->m->relocs[ri].offset;
+        bool found = false;
+        for (usize j = 0; j < offs.size; j++) {
+            if (offs[j] == off) {
+                which[j] = ri;
+                found = true;
+            }
+        }
+        if (!found) {
+            usize at = offs.size;
+            while (at > 0 && offs[at - 1] > off) at--;
+            offs.add(0);
+            which.add(0);
+            for (usize j = offs.size - 1; j > at; j--) {
+                offs[j] = offs[j - 1];
+                which[j] = which[j - 1];
+            }
+            offs[at] = off;
+            which[at] = ri;
+        }
+    }
+    u64 pos = 0;
+    u64 ps = cx->o->ptr_size;
+    for (usize j = 0; j < offs.size; j++) {
+        if (offs[j] > pos) {
+            Piece b;
+            b.start = pos;
+            b.end = offs[j];
+            out.add(b);
+        }
+        Piece r;
+        r.is_reloc = true;
+        r.reloc = which[j];
+        out.add(r);
+        pos = offs[j] + ps;
+    }
+    if (pos < size) {
+        Piece b;
+        b.start = pos;
+        b.end = size;
+        out.add(b);
+    }
+    return out;
+}
+
+// `bytes` padded with zeros to `size`.
+static string Padded(string bytes, u64 size)
+{
+    if (bytes.size >= size) return bytes;
+    std::buffer::Buffer b;
+    b.append_string(bytes);
+    while (b.size < size) b.push(0);
+    return b.view().dup;
+}
+
+// The bytes a global's initializer takes, except a pointer or an aggregate
+// (`ok` false then).
+static string PlainBytes(Cx *cx, ir::Global g, u64 size, bool *ok)
+{
+    *ok = true;
+    ir::Val v = g.init;
+    ir::ValKind k = v.kind;
+    std::buffer::Buffer b;
+    if (k == ir::ValKind::Bytes) return Padded(cx->m->consts[v.id].bytes, size);
+    if (k == ir::ValKind::Int || k == ir::ValKind::UInt) {
+        u64 n = size > 4 ? size : 4;
+        for (u64 i = 0; i < n; i++) b.push(i < 8 ? (u8)(v.bits >> (i * 8)) : 0);
+        return b.view().dup;
+    }
+    if (k == ir::ValKind::Float) {
+        if (cx->m->types[g.ty].kind == ir::TypeKind::Float80) return ir::F64ToF80(v.bits);
+        u64 bits = v.bits;
+        if (size <= 4) {
+            f64 d = *(f64 *)&bits;
+            f32 f = (f32)d;
+            u32 fb = *(u32 *)&f;
+            for (u32 i = 0; i < 4; i++) b.push((u8)(fb >> (i * 8)));
+        } else {
+            for (u32 i = 0; i < 8; i++) b.push((u8)(bits >> (i * 8)));
+        }
+        return b.view().dup;
+    }
+    if (k == ir::ValKind::F80) {
+        string img = Padded(cx->m->consts[v.id].bytes, 16);
+        return img[0:(size < 16 ? size : 16)];
+    }
+    if (k == ir::ValKind::GlobalAddr || k == ir::ValKind::Aggregate) {
+        *ok = false;
+        return "";
+    }
+    return Padded("", size > 0 ? size : 1);
+}
+
+// The LLVM type of a global's definition: its initializer's, as an
+// initializer can hold pointers in the middle of bytes.
+static LLVMTypeRef GlobalType(Cx *cx, ir::Global g, u64 size)
+{
+    LLVMTypeRef i8t = LLVMInt8TypeInContext(cx->ctx);
+    if (g.init.kind == ir::ValKind::GlobalAddr) return cx->ptr();
+    if (g.init.kind == ir::ValKind::Aggregate) {
+        ir::Const c = cx->m->consts[g.init.id];
+        list<Piece> ps = Pieces(cx, c, Padded(c.bytes, size).size);
+        list<LLVMTypeRef> fields;
+        for (usize i = 0; i < ps.size; i++)
+            fields.add(ps[i].is_reloc ? cx->ptr() : LLVMArrayType(i8t, (u32)(ps[i].end - ps[i].start)));
+        LLVMTypeRef *p = TypeArray(&fields);
+        LLVMTypeRef t = LLVMStructTypeInContext(cx->ctx, p, (u32)fields.size, 1);
+        del p;
+        return t;
+    }
+    bool ok = false;
+    string b = PlainBytes(cx, g, size, &ok);
+    return LLVMArrayType(i8t, ok ? (u32)b.size : 1);
+}
+
+static void DeclareGlobals(Cx *cx)
+{
+    ir::Module *m = cx->m;
+    for (u32 i = 0; i < (u32)m->globals.size; i++) {
+        ir::Global g = m->globals[i];
+        ir::Linkage l = g.linkage;
+        bool hidden = l == ir::Linkage::Import || l == ir::Linkage::Internal || l == ir::Linkage::Private;
+        if (hidden && !cx->live.globals[i]) continue;
+        u64 size = ir::SizeOf(m, g.ty);
+        bool imported = l == ir::Linkage::Import;
+        LLVMValueRef lg = LLVMGetNamedGlobal(cx->llmod, cx->c(g.name));
+        if (lg == NULL) {
+            // An import is as large as its type says (LLVM takes that for the
+            // object's extent); of unknown size, it is empty.
+            LLVMTypeRef ty = imported ? LLVMArrayType(LLVMInt8TypeInContext(cx->ctx), (u32)size) : GlobalType(cx, g, size);
+            lg = LLVMAddGlobal(cx->llmod, ty, cx->c(g.name));
+        }
+        if (imported) {
+            LLVMSetLinkage(lg, InList(&m->weak_externs, g.name) ? LLVMLinkage::LLVMExternalWeakLinkage
+                                                                : LLVMLinkage::LLVMExternalLinkage);
+        } else {
+            LLVMSetLinkage(lg, FnLinkage(l));
+            u64 align = ir::AlignOf(m, g.ty);
+            if (g.align.has && (u64)g.align.v > align) align = (u64)g.align.v;
+            LLVMSetAlignment(lg, (u32)(align > 0 ? align : 1));
+            LLVMSetGlobalConstant(lg, g.constant && !g.is_thread_local ? 1 : 0);
+        }
+        if (InList(&m->hidden_symbols, g.name) && LLVMGetLinkage(lg) != LLVMLinkage::LLVMInternalLinkage)
+            LLVMSetVisibility(lg, LLVMVisibility::LLVMHiddenVisibility);
+        if (g.is_thread_local) LLVMSetThreadLocal(lg, 1);
+        string sec = "";
+        if (!g.is_thread_local && PairValue(&m->data_sections, g.name, &sec)) LLVMSetSection(lg, cx->c(sec));
+        cx->globals[i] = lg;
+    }
+}
+
+// Where `sub` first is in `s`, or -1.
+static i64 Find(string s, string sub)
+{
+    if (sub.size > s.size) return -1;
+    for (usize i = 0; i + sub.size <= s.size; i++) {
+        if (s[i:i + sub.size] == sub) return (i64)i;
+    }
+    return -1;
+}
+
+static string Trim(string s)
+{
+    usize a = 0;
+    usize b = s.size;
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r')) b--;
+    return s[a:b];
+}
+
+// `__attribute__((alias))` is a `.set` in the file's assembly: to LLVM, two
+// names it would take for two objects. In this unit an alias is its target.
+static void ResolveAliases(Cx *cx)
+{
+    ir::Module *m = cx->m;
+    list<string> names;
+    list<string> targets;
+    for (usize i = 0; i < m->file_asm.size; i++) {
+        string text = m->file_asm[i];
+        i64 at = Find(text, ".set");
+        if (at < 0) continue;
+        string rest = text[(usize)at + 4:];
+        i64 comma = Find(rest, ",");
+        if (comma < 0) continue;
+        string name = Trim(rest[0:(usize)comma]);
+        string target = Trim(rest[(usize)comma + 1:]);
+        bool found = false;
+        for (usize j = 0; j < names.size; j++) {
+            if (names[j] == name) {
+                targets[j] = target;
+                found = true;
+            }
+        }
+        if (!found) {
+            names.add(name);
+            targets.add(target);
+        }
+    }
+    for (u32 i = 0; i < (u32)m->globals.size; i++) {
+        if (m->globals[i].linkage != ir::Linkage::Import || cx->globals[i] == NULL) continue;
+        for (usize j = 0; j < names.size; j++) {
+            if (names[j] != m->globals[i].name) continue;
+            LLVMValueRef t = LLVMGetNamedGlobal(cx->llmod, cx->c(targets[j]));
+            if (t != NULL) cx->globals[i] = t;
+        }
+    }
+    for (u32 i = 0; i < (u32)m->externs.size; i++) {
+        for (usize j = 0; j < names.size; j++) {
+            if (names[j] != m->externs[i].name) continue;
+            LLVMValueRef t = LLVMGetNamedFunction(cx->llmod, cx->c(targets[j]));
+            if (t != NULL && cx->externs[i] != NULL) cx->externs[i] = t;
+        }
+    }
+}
+
+static LLVMValueRef RelocValue(Cx *cx, ir::Reloc r)
+{
+    LLVMValueRef null = LLVMConstNull(cx->ptr());
+    if (r.kind == ir::ValKind::Global) {
+        LLVMValueRef base = cx->globals[r.target];
+        if (base == NULL) return null;
+        if (r.addend == 0) return base;
+        LLVMValueRef off = LLVMConstInt(LLVMInt64TypeInContext(cx->ctx), (u64)r.addend, 1);
+        LLVMValueRef idx[1] = { off };
+        return LLVMConstGEP2(LLVMInt8TypeInContext(cx->ctx), base, idx, 1);
+    }
+    LLVMValueRef f = r.kind == ir::ValKind::Extern ? cx->externs[r.target] : cx->funcs[r.target];
+    return f != NULL ? f : null;
+}
+
+static LLVMValueRef ConstBytes(Cx *cx, string b)
+{
+    return LLVMConstStringInContext2(cx->ctx, (const char *)b.data, b.size, 1);
+}
+
+static void DefineGlobals(Cx *cx)
+{
+    ir::Module *m = cx->m;
+    for (u32 i = 0; i < (u32)m->globals.size; i++) {
+        ir::Global g = m->globals[i];
+        if (g.linkage == ir::Linkage::Import) continue;
+        LLVMValueRef lg = cx->globals[i];
+        if (lg == NULL) continue;
+        u64 size = ir::SizeOf(m, g.ty);
+        ir::ValKind k = g.init.kind;
+        if (k == ir::ValKind::GlobalAddr) {
+            LLVMValueRef t = cx->globals[g.init.id];
+            if (t == NULL) {
+                cx->error = "a global's initializer names an unknown global";
+                return;
+            }
+            LLVMSetInitializer(lg, t);
+        } else if (k == ir::ValKind::Aggregate) {
+            ir::Const c = m->consts[g.init.id];
+            string data = Padded(c.bytes, size);
+            list<Piece> ps = Pieces(cx, c, data.size);
+            list<LLVMValueRef> vals;
+            for (usize j = 0; j < ps.size; j++) {
+                if (ps[j].is_reloc) vals.add(RelocValue(cx, m->relocs[ps[j].reloc]));
+                else vals.add(ConstBytes(cx, data[ps[j].start:ps[j].end]));
+            }
+            LLVMValueRef *p = ValueArray(&vals);
+            LLVMSetInitializer(lg, LLVMConstStructInContext(cx->ctx, p, (u32)vals.size, 1));
+            del p;
+        } else {
+            bool ok = false;
+            string bytes = PlainBytes(cx, g, size, &ok);
+            if (k == ir::ValKind::Bytes || k == ir::ValKind::Int || k == ir::ValKind::Float || k == ir::ValKind::F80)
+                LLVMSetInitializer(lg, ConstBytes(cx, bytes));
+            else
+                LLVMSetInitializer(lg, LLVMConstNull(LLVMArrayType(LLVMInt8TypeInContext(cx->ctx), (u32)bytes.size)));
+        }
+    }
+}
+
+// `.init_array` / `.fini_array` entries, by priority as the linker orders them.
+static void Constructors(Cx *cx, list<LLVMValueRef> *out)
+{
+    ir::Module *m = cx->m;
+    for (u32 i = 0; i < (u32)m->functions.size; i++) {
+        ir::Function f = m->functions[i];
+        if (f.ctor_kind < 0 || cx->funcs[i] == NULL) continue;
+        string array = f.ctor_kind == 0 ? "init_array" : "fini_array";
+        string section = f.ctor_priority == 65535 ? "." + array : std::Fmt(".{}.{}", array, Pad5(f.ctor_priority));
+        LLVMValueRef g = LLVMAddGlobal(cx->llmod, cx->ptr(), cx->c(".ctor_dtor.entry." + f.name));
+        LLVMSetLinkage(g, LLVMLinkage::LLVMInternalLinkage);
+        LLVMSetSection(g, cx->c(section));
+        LLVMSetAlignment(g, cx->o->ptr_size);
+        LLVMSetInitializer(g, cx->funcs[i]);
+        out->add(g);
+    }
+}
+
+static string Pad5(i32 v)
+{
+    string s = std::Fmt("{}", v);
+    while (s.size < 5) s = "0" + s;
+    return s;
+}
+
+// What the optimizer can't see a use of, and the object needs: a variable in
+// a named section, and an internal symbol only assembler text names.
+static void NamedElsewhere(Cx *cx, list<LLVMValueRef> *out)
+{
+    ir::Module *m = cx->m;
+    dict<string, u32> words = ir::AsmNames(m);
+    for (u32 i = 0; i < (u32)m->globals.size; i++) {
+        ir::Global g = m->globals[i];
+        if (cx->globals[i] == NULL || g.linkage == ir::Linkage::Import) continue;
+        string sec = "";
+        if (PairValue(&m->data_sections, g.name, &sec) || words[g.name] != 0) out->add(cx->globals[i]);
+    }
+    for (u32 i = 0; i < (u32)m->functions.size; i++) {
+        if (cx->funcs[i] != NULL && words[m->functions[i].name] != 0) out->add(cx->funcs[i]);
+    }
+}
+
+// What the optimizer must keep: `llvm.used`, for the linker too.
+static void Keep(Cx *cx, string name, list<LLVMValueRef> *used)
+{
+    if (used->size == 0) return;
+    LLVMValueRef *p = ValueArray(used);
+    LLVMValueRef init = LLVMConstArray2(cx->ptr(), p, used->size);
+    del p;
+    LLVMValueRef g = LLVMAddGlobal(cx->llmod, LLVMTypeOf(init), cx->c(name));
+    LLVMSetLinkage(g, LLVMLinkage::LLVMAppendingLinkage);
+    LLVMSetSection(g, "llvm.metadata");
+    LLVMSetInitializer(g, init);
+}
+
+// Step 4: the body (func.sic). Until then, `unreachable`.
+static void EmitFunction(Cx *cx, u32 i)
+{
+    LLVMPositionBuilderAtEnd(cx->builder, LLVMAppendBasicBlockInContext(cx->ctx, cx->funcs[i], ""));
+    LLVMBuildUnreachable(cx->builder);
+}
+
+// ── Compile ─────────────────────────────────────────────────────────────────
+
+static Object Fail(string what)
+{
+    Object o;
+    o.error = what;
+    return o;
+}
+
+// The module in `sir` (written by Rust's sic-sir) as an object file, or
+// assembler text with `o->assembly`. The strings are BackendOptions':
+// `features` comma-separated.
+Object Compile(string sir, Options *o, string features, string stack_guard, string stack_guard_reg,
+               string stack_guard_symbol, string zero_call_used_regs)
+{
+    ir::Module m;
+    string err = ir::ReadSir((u8 *)sir.data, sir.size, &m);
+    if (err != "") return Fail("reading the module: " + err);
+
+    LLVMInitializeX86TargetInfo();
+    LLVMInitializeX86Target();
+    LLVMInitializeX86TargetMC();
+    LLVMInitializeX86AsmPrinter();
+    LLVMInitializeX86AsmParser();
+    LLVMInitializeX86Disassembler();
+    // i386 (`-m32`) as clang's: `i386-pc-linux-gnu`, CPU `pentium4` (SSE2).
+    string triple = "i386-pc-linux-gnu";
+    string cpu = "pentium4";
+    if (o->ptr_size != 4) {
+        triple = Message(LLVMGetDefaultTargetTriple());
+        cpu = "x86-64";
+    }
+
+    Cx cx;
+    cx.m = &m;
+    cx.o = o;
+    cx.features = features;
+    cx.stack_guard = stack_guard;
+    cx.stack_guard_reg = stack_guard_reg;
+    cx.stack_guard_symbol = stack_guard_symbol;
+    cx.zero_call_used_regs = zero_call_used_regs;
+    defer cx.free_cstrs();
+    LLVMTargetRef target = NULL;
+    char *terr = NULL;
+    if (LLVMGetTargetFromTriple(cx.c(triple), &target, &terr) != 0) return Fail(Message(terr));
+    LLVMCodeGenOptLevel level = LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault;
+    if (o->opt == 0) level = LLVMCodeGenOptLevel::LLVMCodeGenLevelNone;
+    else if (o->opt == 1) level = LLVMCodeGenOptLevel::LLVMCodeGenLevelLess;
+    LLVMRelocMode reloc = o->pic ? LLVMRelocMode::LLVMRelocPIC : LLVMRelocMode::LLVMRelocStatic;
+    LLVMCodeModel model = o->no_text_data ? LLVMCodeModel::LLVMCodeModelKernel : LLVMCodeModel::LLVMCodeModelDefault;
+    LLVMTargetMachineRef machine = LLVMCreateTargetMachine(target, cx.c(triple), cx.c(cpu), cx.c(TargetFeatures(o, features)),
+                                                           level, reloc, model);
+    if (machine == NULL) return Fail("LLVM has no target machine for this configuration");
+    defer LLVMDisposeTargetMachine(machine);
+
+    cx.ctx = LLVMContextCreate();
+    defer LLVMContextDispose(cx.ctx);
+    cx.llmod = LLVMModuleCreateWithNameInContext(cx.c(m.name), cx.ctx);
+    defer LLVMDisposeModule(cx.llmod);
+    // `-S` names the source in `.file`, as GCC and clang do.
+    if (m.has_source_file) LLVMSetSourceFileName(cx.llmod, cx.c(m.source_file), m.source_file.size);
+    LLVMSetTarget(cx.llmod, cx.c(triple));
+    LLVMTargetDataRef td = LLVMCreateTargetDataLayout(machine);
+    char *layout = LLVMCopyStringRepOfTargetData(td);
+    LLVMSetDataLayout(cx.llmod, layout);
+    LLVMDisposeMessage(layout);
+    LLVMDisposeTargetData(td);
+    cx.builder = LLVMCreateBuilderInContext(cx.ctx);
+    defer LLVMDisposeBuilder(cx.builder);
+
+    cx.live = ir::LiveItems(&m);
+    for (usize i = 0; i < m.functions.size; i++) cx.funcs.add(NULL);
+    for (usize i = 0; i < m.externs.size; i++) cx.externs.add(NULL);
+    for (usize i = 0; i < m.globals.size; i++) cx.globals.add(NULL);
+
+    string asm_text = "";
+    MitigationFlags(&cx);
+    DeclareFunctions(&cx, &asm_text);
+    if (cx.error != "") return Fail(cx.error);
+    DeclareGlobals(&cx);
+    ResolveAliases(&cx);
+    DefineGlobals(&cx);
+    if (cx.error != "") return Fail(cx.error);
+    list<LLVMValueRef> used;
+    Constructors(&cx, &used);
+    for (u32 i = 0; i < (u32)m.functions.size; i++) {
+        if (cx.funcs[i] == NULL) continue;
+        EmitFunction(&cx, i);
+        if (cx.error != "") return Fail(cx.error);
+    }
+    for (usize i = 0; i < m.used_functions.size; i++) {
+        LLVMValueRef f = LLVMGetNamedFunction(cx.llmod, cx.c(m.used_functions[i]));
+        if (f != NULL) used.add(f);
+    }
+    Keep(&cx, "llvm.used", &used);
+    list<LLVMValueRef> elsewhere;
+    NamedElsewhere(&cx, &elsewhere);
+    Keep(&cx, "llvm.compiler.used", &elsewhere);
+    // File-scope `asm(...)` is the module's assembly.
+    for (usize i = 0; i < m.file_asm.size; i++) asm_text = asm_text + m.file_asm[i] + "\n";
+    if (m.has_module_producer) {
+        // `.ident`, not a `.comment` section of its own: GNU `as` warns about
+        // the latter's attributes.
+        std::buffer::Buffer p;
+        for (usize i = 0; i < m.module_producer.size; i++) {
+            u8 ch = m.module_producer[i];
+            if (ch == '\\' || ch == '"') p.push('\\');
+            p.push(ch);
+        }
+        asm_text = asm_text + ".ident \"" + p.view() + "\"\n";
+    }
+    if (asm_text.size > 0) LLVMSetModuleInlineAsm2(cx.llmod, cx.c(asm_text), asm_text.size);
+    if (!o->pic || o->pie) AssumeLocal(cx.llmod, o->pic);
+
+    char *verr = NULL;
+    if (LLVMVerifyModule(cx.llmod, LLVMVerifierFailureAction::LLVMReturnStatusAction, &verr) != 0)
+        return Fail("LLVM rejected the module: " + Message(verr));
+    Message(verr);
+    // Unoptimized, `always_inline` functions are still inlined, as clang's -O0,
+    // and a branch on a constant is folded.
+    string pipeline = "always-inline,function(simplifycfg)";
+    if (o->opt == 1) pipeline = "default<O1>";
+    else if (o->opt == 2) pipeline = "default<O2>";
+    else if (o->opt == 3) pipeline = "default<Os>";
+    if (getenv("SIC_DUMP_LLVM") != NULL) {
+        string text = Message(LLVMPrintModuleToString(cx.llmod));
+        std::file::WriteString(std::file::Stderr(), text + "\n");
+    }
+    LLVMPassBuilderOptionsRef popts = LLVMCreatePassBuilderOptions();
+    LLVMErrorRef perr = LLVMRunPasses(cx.llmod, cx.c(pipeline), machine, popts);
+    LLVMDisposePassBuilderOptions(popts);
+    if (perr != NULL) return Fail(Message(LLVMGetErrorMessage(perr)));
+    // `-S`: LLVM's own assembly, inline asm in it as written.
+    LLVMCodeGenFileType kind = o->assembly ? LLVMCodeGenFileType::LLVMAssemblyFile : LLVMCodeGenFileType::LLVMObjectFile;
+    char *eerr = NULL;
+    LLVMMemoryBufferRef buf = NULL;
+    if (LLVMTargetMachineEmitToMemoryBuffer(machine, cx.llmod, kind, &eerr, &buf) != 0) return Fail(Message(eerr));
+    Object out;
+    out.size = LLVMGetBufferSize(buf);
+    out.data = new u8(out.size > 0 ? out.size : 1);
+    const char *start = LLVMGetBufferStart(buf);
+    for (usize i = 0; i < out.size; i++) out.data[i] = (u8)start[i];
+    LLVMDisposeMemoryBuffer(buf);
+    return out;
+}
+
+// Frees what Compile allocated.
+void Free(Object *o)
+{
+    if (o->data != NULL) del o->data;
+    o->data = NULL;
+    o->size = 0;
+}

@@ -46,8 +46,10 @@ for lib in "${LIBS[@]}"; do
 done
 
 # The parts, in sic/<part>/ (franken/build.rs and src/parts.rs list them too;
-# irtrip is no stage but SIC_SIR_ROUNDTRIP=sic).
+# irtrip is no stage but SIC_SIR_ROUNDTRIP=sic). llvm, the back end, only with
+# the LLVM back end.
 PARTS=(lexer irtrip)
+[[ ",$BACKENDS," == *,llvm,* ]] && PARTS+=(llvm)
 for part in "${PARTS[@]}"; do
     echo ">> building part $part"
     "$BOOT" -O2 -g --emit-crate "$ROOT/sic/$part"

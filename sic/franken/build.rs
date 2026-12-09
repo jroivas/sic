@@ -9,8 +9,9 @@
 use std::path::Path;
 
 /// The parts there are, as sic/<name>/ folders; parts.rs lists the stages they
-/// give. irtrip is no stage: it is `SIC_SIR_ROUNDTRIP=sic`.
-const PARTS: &[&str] = &["lexer", "irtrip"];
+/// give. irtrip is no stage: it is `SIC_SIR_ROUNDTRIP=sic`. llvm needs LLVM,
+/// so only with the `llvm` feature (whose inkwell links libLLVM).
+const PARTS: &[&str] = &["lexer", "irtrip", "llvm"];
 
 /// The libraries the parts import, as sic/build.sh's LIBS, in link order (a
 /// library before the ones it imports).
@@ -30,6 +31,7 @@ fn main() {
         let bindings = dir.join("rust/src/bindings.rs");
         for f in [&lib, &bindings] { println!("cargo:rerun-if-changed={}", f.display()); }
         if !lib.exists() || !bindings.exists() { continue; }
+        if *part == "llvm" && std::env::var_os("CARGO_FEATURE_LLVM").is_none() { continue; }
         println!("cargo:rustc-cfg=sic_{}", part);
         println!("cargo:rustc-env=SIC_{}_BINDINGS={}", part.to_uppercase(), bindings.canonicalize().unwrap().display());
         println!("cargo:rustc-link-search=native={}", dir.display());

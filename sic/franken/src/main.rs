@@ -6,6 +6,8 @@
 mod irtrip;
 #[cfg(sic_lexer)]
 mod lexer;
+#[cfg(sic_llvm)]
+mod llvm;
 mod parts;
 
 fn main() {

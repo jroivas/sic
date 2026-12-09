@@ -328,6 +328,16 @@ when it blocks a part. Some will show up soon:
   same name (`cbor::Major::Map` hid a test's `Map()`).
 - Done (0.3.3): `f().dup` ran `f()` twice (the `.sir` reader read two
   strings per `r.text().dup`).
+- Done (0.3.4): a folder module's function sees a later file's globals and
+  constants; `struct X;` makes `X` a type (opaque until defined).
+- A list gives no pointer to its elements (`&l[0]` is refused, as an
+  element moves when the list grows), so a C function taking an array (most
+  of LLVM-C's) gets a copy: `TypeArray`/`ValueArray` in sic/llvm. Cheap for
+  the small arrays there; a `.data`-like view, valid until the list next
+  grows, would avoid it.
+- `--emit-crate` can't build a struct or set its `string` fields from Rust:
+  `llvm::Options` holds scalars only (built zeroed), and `Compile` takes the
+  strings as parameters.
 
 ## Done when (0.4.0)
 

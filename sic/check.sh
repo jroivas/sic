@@ -43,6 +43,11 @@ step "franken tests" sic/build.sh release --test
 if "$SIC" -print-parts | awk '$1 == "lexer" && $2 == "yes" { f = 1 } END { exit !f }'; then
     step "lexer comparison" env FRANKEN="$SIC" sic/tests/diff-lexer.sh
 fi
+# The SIC LLVM back end against sic-llvm, by the module each builds: the module
+# level so far (sic/design/llvm.md, step 3; the bodies are step 4).
+if "$SIC" -print-parts | awk '$1 == "llvm" && $2 == "yes" { f = 1 } END { exit !f }'; then
+    step "llvm comparison (module level)" env FRANKEN="$SIC" DECLS=1 sic/tests/diff-llvm.sh
+fi
 step "abi vs gcc" env SIC="$SIC" tests/abi/abi.sh
 for be in $("$SIC" -print-backends); do
     step "moduletest ($be)" env SIC="$SIC" SIC_BACKEND="$be" FAILFAST=1 ./moduletest_rust.sh "$LOGDIR/mod_$be"

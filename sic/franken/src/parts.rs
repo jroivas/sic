@@ -19,7 +19,7 @@ pub const PARTS: &[Part] = &[
     Part { name: "parser", letter: 'p', built: false, default: false },
     Part { name: "lower", letter: 'i', built: false, default: false },
     Part { name: "opt", letter: 'o', built: false, default: false },
-    Part { name: "llvm", letter: 'b', built: false, default: false },
+    Part { name: "llvm", letter: 'b', built: cfg!(sic_llvm), default: false },
 ];
 
 fn names() -> String { PARTS.iter().map(|p| p.name).collect::<Vec<_>>().join(", ") }
@@ -77,6 +77,8 @@ pub fn stages(active: &[&str]) -> sic::Stages {
     let mut stages = sic::Stages::RUST;
     #[cfg(sic_lexer)]
     if active.contains(&"lexer") { stages.lex = crate::lexer::lex; }
+    #[cfg(sic_llvm)]
+    if active.contains(&"llvm") { stages.backends = crate::llvm::backends; }
     // Not a stage: used when SIC_SIR_ROUNDTRIP=sic asks for it.
     #[cfg(sic_irtrip)]
     { stages.sir_roundtrip = Some(crate::irtrip::round_trip); }
