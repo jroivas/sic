@@ -787,6 +787,14 @@ if command -v readelf >/dev/null 2>&1; then
     fi
 fi
 
+# ── -g, -g0: the last one wins, as GCC's ─────────────────────────────────────
+if command -v readelf >/dev/null 2>&1; then
+    printf 'int dg(void){return 1;}\n' > dg.c
+    dbg() { "$SIC" "$@" -c dg.c -o dg.o 2>err && readelf -S dg.o | grep -q debug_info && echo yes || echo no; }
+    got="$(dbg -g) $(dbg -g0) $(dbg -g -g0) $(dbg -g0 -g) $(dbg -gdwarf-4) $(dbg -gz)"
+    [ "$got" = "yes no no yes yes no" ] && ok "debug-flag-g0" || bad "debug-flag-g0" "got: $got (want: yes no no yes yes no)"
+fi
+
 # ── No sic <-> sic-cpp recursion ─────────────────────────────────────────────
 # Builds often set CC=sic. sic-cpp must not pick sic as its host compiler, and
 # even when forced to (SIC_HOST_CC=sic), the nested sic must not start sic-cpp
