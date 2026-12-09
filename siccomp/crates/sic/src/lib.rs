@@ -757,7 +757,10 @@ pub fn main_with(stages: Stages) {
             // Debug-info flags: `-g`, `-g0..3`, `-ggdb`, `-gdwarf-4`, ... These
             // are always attached in GCC/Clang, so a plain prefix match is safe
             // and avoids clap swallowing the following filename as a value.
-            want_debug = true;
+            // As GCC's, the last one wins: `-g0` turns debug information off,
+            // and what only tunes it (`-gno-…`, `-gz…`) leaves it as it is.
+            if a == "-g0" { want_debug = false; }
+            else if !a.starts_with("-gno-") && !a.starts_with("-gz") { want_debug = true; }
         } else if a == "-O" {
             // Bare `-O` means `-O1` in GCC/Clang; clap requires an attached value.
             argv.push("-O1".to_string());
