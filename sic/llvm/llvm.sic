@@ -3,8 +3,8 @@
 // sic-llvm, call for call, so the LLVM module is the same: `SIC_DUMP_LLVM`
 // prints it before the passes, and sic/tests/diff-llvm.sh compares the two.
 // This file is sic-llvm's lib.rs and types.rs: the target machine, the
-// declarations, the globals and the module's attributes. The function bodies
-// are step 4 (each is `unreachable` until then).
+// declarations, the globals and the module's attributes; func.sic is the
+// function bodies.
 module llvm;
 
 import std;
@@ -310,18 +310,18 @@ private struct Cx {
         if (s.cc == ir::CC_WIN64) LLVMSetFunctionCallConv(f, 79);
         return f;
     }
-}
+};
 
 // A list's elements as a C array, for LLVM-C (a list gives no pointer to its
 // storage). The caller dels it.
-static LLVMTypeRef *TypeArray(list<LLVMTypeRef> *l)
+private LLVMTypeRef *TypeArray(list<LLVMTypeRef> *l)
 {
     LLVMTypeRef *a = new LLVMTypeRef(l->size + 1);
     for (usize i = 0; i < l->size; i++) a[i] = (*l)[i];
     return a;
 }
 
-static LLVMValueRef *ValueArray(list<LLVMValueRef> *l)
+private LLVMValueRef *ValueArray(list<LLVMValueRef> *l)
 {
     LLVMValueRef *a = new LLVMValueRef(l->size + 1);
     for (usize i = 0; i < l->size; i++) a[i] = (*l)[i];
@@ -473,14 +473,14 @@ static void AssumeLocal(LLVMModuleRef lm, bool definitions_only)
     }
 }
 
-static string FromC(const char *s)
+private string FromC(const char *s)
 {
     if (s == NULL) return "";
     return string.create((u8 *)s, strlen(s)).dup;
 }
 
 // LLVM's message `s` as a string, disposed.
-static string Message(char *s)
+private string Message(char *s)
 {
     string out = FromC(s);
     if (s != NULL) LLVMDisposeMessage(s);
@@ -920,13 +920,6 @@ static void Keep(Cx *cx, string name, list<LLVMValueRef> *used)
     LLVMSetInitializer(g, init);
 }
 
-// Step 4: the body (func.sic). Until then, `unreachable`.
-static void EmitFunction(Cx *cx, u32 i)
-{
-    LLVMPositionBuilderAtEnd(cx->builder, LLVMAppendBasicBlockInContext(cx->ctx, cx->funcs[i], ""));
-    LLVMBuildUnreachable(cx->builder);
-}
-
 // ── Compile ─────────────────────────────────────────────────────────────────
 
 static Object Fail(string what)
@@ -1014,7 +1007,7 @@ Object Compile(string sir, Options *o, string features, string stack_guard, stri
     Constructors(&cx, &used);
     for (u32 i = 0; i < (u32)m.functions.size; i++) {
         if (cx.funcs[i] == NULL) continue;
-        EmitFunction(&cx, i);
+        EmitFunction(&cx, i);         // func.sic
         if (cx.error != "") return Fail(cx.error);
     }
     for (usize i = 0; i < m.used_functions.size; i++) {

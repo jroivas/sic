@@ -1,0 +1,1375 @@
+// One function's IR as LLVM instructions: sic-llvm's func.rs, call for call.
+// SIMD (`Simd`, `VecMoveMask`) is simd.sic's and DWARF debug.sic's (steps 6
+// and 5 of sic/design/llvm.md).
+module llvm;
+
+import std;
+import ir;
+
+// Instr.sub: the operators, in sir.md's tag order.
+static const u8 BIN_ADD = 0;
+static const u8 BIN_SUB = 1;
+static const u8 BIN_MUL = 2;
+static const u8 BIN_SDIV = 3;
+static const u8 BIN_UDIV = 4;
+static const u8 BIN_SREM = 5;
+static const u8 BIN_UREM = 6;
+static const u8 BIN_FADD = 7;
+static const u8 BIN_FSUB = 8;
+static const u8 BIN_FMUL = 9;
+static const u8 BIN_FDIV = 10;
+static const u8 BIN_FREM = 11;
+static const u8 BIN_AND = 12;
+static const u8 BIN_OR = 13;
+static const u8 BIN_XOR = 14;
+static const u8 BIN_SHL = 15;
+static const u8 BIN_ASHR = 16;
+static const u8 BIN_LSHR = 17;
+static const u8 BIN_ROTL = 18;
+
+static const u8 UN_NEG = 0;
+static const u8 UN_FNEG = 1;
+static const u8 UN_NOT = 2;
+static const u8 UN_BOOLNOT = 3;
+static const u8 UN_CLZ = 4;
+static const u8 UN_CTZ = 5;
+
+static const u8 CAST_SEXT = 0;
+static const u8 CAST_ZEXT = 1;
+static const u8 CAST_TRUNC = 2;
+static const u8 CAST_SITOFP = 6;
+static const u8 CAST_UITOFP = 7;
+static const u8 CAST_FPTOSI = 8;
+static const u8 CAST_FPTOUI = 9;
+static const u8 CAST_FPEXT = 10;
+static const u8 CAST_FPTRUNC = 11;
+static const u8 CAST_BOOLTOINT = 12;
+
+// A type's kind and width, as inkwell's matches see them.
+static LLVMTypeKind KindOf(LLVMTypeRef t) { return LLVMGetTypeKind(t); }
+
+static bool IsFloatT(LLVMTypeRef t)
+{
+    LLVMTypeKind k = LLVMGetTypeKind(t);
+    return k == LLVMTypeKind::LLVMHalfTypeKind || k == LLVMTypeKind::LLVMBFloatTypeKind
+        || k == LLVMTypeKind::LLVMFloatTypeKind || k == LLVMTypeKind::LLVMDoubleTypeKind
+        || k == LLVMTypeKind::LLVMX86_FP80TypeKind || k == LLVMTypeKind::LLVMFP128TypeKind
+        || k == LLVMTypeKind::LLVMPPC_FP128TypeKind;
+}
+
+static bool IsIntT(LLVMTypeRef t) { return LLVMGetTypeKind(t) == LLVMTypeKind::LLVMIntegerTypeKind; }
+static bool IsPtrT(LLVMTypeRef t) { return LLVMGetTypeKind(t) == LLVMTypeKind::LLVMPointerTypeKind; }
+static bool IsVecT(LLVMTypeRef t) { return LLVMGetTypeKind(t) == LLVMTypeKind::LLVMVectorTypeKind; }
+
+static u32 SizeBits(LLVMTypeRef t)
+{
+    LLVMTypeKind k = LLVMGetTypeKind(t);
+    if (k == LLVMTypeKind::LLVMIntegerTypeKind) return LLVMGetIntTypeWidth(t);
+    if (k == LLVMTypeKind::LLVMHalfTypeKind || k == LLVMTypeKind::LLVMBFloatTypeKind) return 16;
+    if (k == LLVMTypeKind::LLVMFloatTypeKind) return 32;
+    if (k == LLVMTypeKind::LLVMDoubleTypeKind) return 64;
+    if (k == LLVMTypeKind::LLVMX86_FP80TypeKind) return 80;
+    if (k == LLVMTypeKind::LLVMFP128TypeKind || k == LLVMTypeKind::LLVMPPC_FP128TypeKind) return 128;
+    if (k == LLVMTypeKind::LLVMPointerTypeKind) return 64;
+    if (k == LLVMTypeKind::LLVMVectorTypeKind) return LLVMGetVectorSize(t) * SizeBits(LLVMGetElementType(t));
+    return 0;
+}
+
+// The next power of two at or above `v` (v > 0).
+static u32 Pow2(u32 v)
+{
+    u32 p = 1;
+    while (p < v) p *= 2;
+    return p;
+}
+
+// One function being emitted.
+private struct Fx {
+    Cx *cx;
+    u32 fi;                          // its index in Module.functions
+    ir::Function f;
+    LLVMValueRef lf;
+    LLVMBasicBlockRef entry;
+    list<LLVMBasicBlockRef> blocks;  // by block id
+    list<LLVMValueRef> vals;         // by value id
+    list<LLVMValueRef> pvals;        // the parameters', by index
+    ir::ValueTypes vt;
+    // The type of each scalar stack slot, by its alloca's id: a store is at
+    // that width, whatever the value's.
+    list<LLVMTypeRef> slots;
+    // Each VLA's saved stack pointer slot, by its VlaAlloc's dest.
+    list<LLVMValueRef> vla_saves;
+
+    LLVMBuilderRef b(Fx *self) { return self->cx->builder; }
+
+    void fail(Fx *self, string what)
+    {
+        if (self->cx->error == "") self->cx->error = what;
+    }
+
+    LLVMValueRef get(Fx *self, u32 id)
+    {
+        if (id >= ir::PARAM_VAL_BASE) {
+            u32 p = id - ir::PARAM_VAL_BASE;
+            return p < self->pvals.size ? self->pvals[p] : NULL;
+        }
+        return id < self->vals.size ? self->vals[id] : NULL;
+    }
+
+    void set(Fx *self, u32 id, LLVMValueRef v)
+    {
+        if (id >= ir::PARAM_VAL_BASE) {
+            u32 p = id - ir::PARAM_VAL_BASE;
+            while (self->pvals.size <= p) self->pvals.add(NULL);
+            self->pvals[p] = v;
+            return;
+        }
+        while (self->vals.size <= id) self->vals.add(NULL);
+        self->vals[id] = v;
+    }
+
+    LLVMTypeRef slot_type(Fx *self, ir::Val v)
+    {
+        if (v.kind != ir::ValKind::Local || v.id >= self->slots.size) return NULL;
+        return self->slots[v.id];
+    }
+
+    // The IR type of local `v` (an index + 1; 0 when unknown).
+    u32 type_of(Fx *self, ir::Val v)
+    {
+        if (v.kind != ir::ValKind::Local) return 0;
+        return ir::TypeOf(&self->vt, v.id);
+    }
+
+    // ── Memory ──────────────────────────────────────────────────────────────
+
+    // A stack object, in the entry block wherever it is asked for, zeroed (an
+    // object never written is `undef` to LLVM, which it may optimize on).
+    LLVMValueRef slot(Fx *self, u32 size, u32 align)
+    {
+        LLVMBasicBlockRef here = LLVMGetInsertBlock(self->b());
+        LLVMPositionBuilderAtEnd(self->b(), self->entry);
+        LLVMValueRef p = LLVMBuildAlloca(self->b(), LLVMArrayType(LLVMInt8TypeInContext(self->cx->ctx), size), "");
+        LLVMSetAlignment(p, align);
+        self->zero_fill(p, LLVMConstInt(LLVMInt64TypeInContext(self->cx->ctx), size, 0), align);
+        if (here != NULL) LLVMPositionBuilderAtEnd(self->b(), here);
+        return p;
+    }
+
+    void zero_fill(Fx *self, LLVMValueRef p, LLVMValueRef n, u32 align)
+    {
+        LLVMBuildMemSet(self->b(), p, LLVMConstNull(LLVMInt8TypeInContext(self->cx->ctx)), n, align > 1 ? align : 1);
+    }
+
+    // The type of an object of `ty` in memory (`long double` is x87, an
+    // aggregate its bytes).
+    LLVMTypeRef mem_type(Fx *self, u32 ty)
+    {
+        LLVMTypeRef v = self->cx->vector_type(ty);
+        if (v != NULL) return v;
+        ir::TypeKind k = self->cx->m->types[ty].kind;
+        if (k == ir::TypeKind::Float80) return LLVMX86FP80TypeInContext(self->cx->ctx);
+        if (k == ir::TypeKind::Struct || k == ir::TypeKind::Union || k == ir::TypeKind::Array) {
+            u64 size = ir::SizeOf(self->cx->m, ty);
+            return LLVMArrayType(LLVMInt8TypeInContext(self->cx->ctx), (u32)(size > 0 ? size : 1));
+        }
+        return self->cx->value_type(ty);
+    }
+
+    // The type of an asm register operand: its memory type, but a 256- or
+    // 512-bit `vector_size` value is a vector, for a ymm/zmm register.
+    LLVMTypeRef asm_type(Fx *self, u32 ty)
+    {
+        ir::Type t = self->cx->m->types[ty];
+        if (t.kind == ir::TypeKind::Array) {
+            u64 bits = ir::SizeOf(self->cx->m, t.elem) * 8 * t.len;
+            if (bits == 256 || bits == 512) {
+                ir::Type e = self->cx->m->types[t.elem];
+                LLVMTypeRef et = NULL;
+                if (e.kind == ir::TypeKind::Float32) et = LLVMFloatTypeInContext(self->cx->ctx);
+                else if (e.kind == ir::TypeKind::Float64) et = LLVMDoubleTypeInContext(self->cx->ctx);
+                else if (e.kind == ir::TypeKind::Int && (e.bits == 8 || e.bits == 16 || e.bits == 32 || e.bits == 64))
+                    et = self->cx->int_type(e.bits);
+                if (et != NULL) return LLVMVectorType(et, (u32)t.len);
+            }
+        }
+        return self->mem_type(ty);
+    }
+
+    LLVMValueRef gep(Fx *self, LLVMValueRef base, LLVMValueRef off)
+    {
+        LLVMValueRef idx[1] = { off };
+        return LLVMBuildGEP2(self->b(), LLVMInt8TypeInContext(self->cx->ctx), base, idx, 1, "");
+    }
+
+    LLVMValueRef gep_const(Fx *self, LLVMValueRef base, u64 off)
+    {
+        if (off == 0) return base;
+        return self->gep(base, LLVMConstInt(LLVMInt64TypeInContext(self->cx->ctx), off, 1));
+    }
+
+    // Accesses carry no alignment promise: the IR does not say.
+    LLVMValueRef load(Fx *self, LLVMTypeRef ty, LLVMValueRef p)
+    {
+        LLVMValueRef v = LLVMBuildLoad2(self->b(), ty, p, "");
+        LLVMSetAlignment(v, 1);
+        return v;
+    }
+
+    void store(Fx *self, LLVMValueRef p, LLVMValueRef v)
+    {
+        LLVMSetAlignment(LLVMBuildStore(self->b(), v, p), 1);
+    }
+
+    // Exactly `c.bytes` bytes of a register-sized value.
+    void store_chunk(Fx *self, LLVMValueRef v, LLVMValueRef base, ir::Chunk c)
+    {
+        LLVMValueRef p = self->gep_const(base, c.offset);
+        if (c.cls == ir::RegClass::Sse || c.bytes == 8) {
+            self->store(p, v);
+            return;
+        }
+        LLVMValueRef n = LLVMBuildTrunc(self->b(), v, self->cx->int_type(c.bytes * 8), "");
+        self->store(p, n);
+    }
+
+    LLVMValueRef load_chunk(Fx *self, LLVMValueRef base, ir::Chunk c)
+    {
+        LLVMValueRef p = self->gep_const(base, c.offset);
+        if (c.cls == ir::RegClass::Sse) return self->load(self->cx->chunk_type(c), p);
+        LLVMTypeRef i64t = LLVMInt64TypeInContext(self->cx->ctx);
+        if (c.bytes == 8) return self->load(i64t, p);
+        LLVMValueRef v = self->load(self->cx->int_type(c.bytes * 8), p);
+        return LLVMBuildZExt(self->b(), v, i64t, "");
+    }
+
+    // ── Values ──────────────────────────────────────────────────────────────
+
+    LLVMValueRef zero(Fx *self, LLVMTypeRef t) { return LLVMConstNull(t); }
+
+    // A value, a constant taking the type it is wanted at.
+    LLVMValueRef val(Fx *self, ir::Val v, LLVMTypeRef hint)
+    {
+        ir::ValKind k = v.kind;
+        if (k == ir::ValKind::Local) {
+            LLVMValueRef x = self->get(v.id);
+            return x != NULL ? x : self->zero(hint);
+        }
+        if (k == ir::ValKind::Global) {
+            LLVMValueRef g = v.id < self->cx->globals.size ? self->cx->globals[v.id] : NULL;
+            return g != NULL ? g : self->zero(self->cx->ptr());
+        }
+        if (k == ir::ValKind::Func || k == ir::ValKind::Extern) {
+            LLVMValueRef f = self->callee(v);
+            return f != NULL ? f : self->zero(self->cx->ptr());
+        }
+        return self->constant(v, hint);
+    }
+
+    // A function (defined or extern) as declared, or NULL.
+    LLVMValueRef callee(Fx *self, ir::Val v)
+    {
+        if (v.kind == ir::ValKind::Func) return v.id < self->cx->funcs.size ? self->cx->funcs[v.id] : NULL;
+        if (v.kind == ir::ValKind::Extern) return v.id < self->cx->externs.size ? self->cx->externs[v.id] : NULL;
+        return NULL;
+    }
+
+    LLVMValueRef constant(Fx *self, ir::Val v, LLVMTypeRef hint)
+    {
+        Cx *cx = self->cx;
+        LLVMTypeRef i64t = LLVMInt64TypeInContext(cx->ctx);
+        ir::ValKind k = v.kind;
+        if (k == ir::ValKind::Int || k == ir::ValKind::UInt) {
+            bool sign = k == ir::ValKind::Int;
+            if (IsIntT(hint)) return LLVMConstInt(hint, v.bits, sign ? 1 : 0);
+            if (IsFloatT(hint)) return LLVMConstReal(hint, sign ? (f64)(i64)v.bits : (f64)v.bits);
+            if (IsPtrT(hint)) return LLVMConstIntToPtr(LLVMConstInt(i64t, v.bits, sign ? 1 : 0), hint);
+            return self->zero(hint);
+        }
+        if (k == ir::ValKind::Float) {
+            u64 bits = v.bits;
+            f64 d = *(f64 *)&bits;
+            if (IsFloatT(hint)) return LLVMConstReal(hint, d);
+            return LLVMConstReal(LLVMDoubleTypeInContext(cx->ctx), d);
+        }
+        if (k == ir::ValKind::F80) {
+            // Exactly: the image as an `i80`, bit-cast (a constant fold).
+            string x = cx->m->consts[v.id].bytes;
+            u64 w[2] = { 0, 0 };
+            for (u32 i = 0; i < 10 && i < x.size; i++) w[i / 8] |= (u64)(u8)x[i] << ((i % 8) * 8);
+            LLVMValueRef i = LLVMConstIntOfArbitraryPrecision(cx->int_type(80), 2, w);
+            return LLVMConstBitCast(i, LLVMX86FP80TypeInContext(cx->ctx));
+        }
+        if (k == ir::ValKind::Bool) return LLVMConstInt(LLVMInt8TypeInContext(cx->ctx), v.bits != 0 ? 1 : 0, 0);
+        if (k == ir::ValKind::Null || k == ir::ValKind::Undef || k == ir::ValKind::Zeroinit) return self->zero(hint);
+        return self->zero(cx->ptr());
+    }
+
+    LLVMValueRef intrinsic(Fx *self, string name, LLVMTypeRef *tys, u32 n)
+    {
+        u32 id = LLVMLookupIntrinsicID(self->cx->c(name), name.size);
+        if (id == 0 || (LLVMIntrinsicIsOverloaded(id) != 0 && n == 0)) {
+            self->fail("no LLVM intrinsic " + name);
+            return NULL;
+        }
+        return LLVMGetIntrinsicDeclaration(self->cx->llmod, id, tys, n);
+    }
+
+    LLVMValueRef call_intrinsic(Fx *self, string name, LLVMTypeRef *tys, u32 ntys, LLVMValueRef *args, u32 nargs)
+    {
+        LLVMValueRef f = self->intrinsic(name, tys, ntys);
+        if (f == NULL) return NULL;
+        return LLVMBuildCall2(self->b(), LLVMGlobalGetValueType(f), f, args, nargs, "");
+    }
+
+    // `v` as an integer: a pointer is its address.
+    LLVMValueRef as_int(Fx *self, LLVMValueRef v)
+    {
+        LLVMTypeRef t = LLVMTypeOf(v);
+        if (IsPtrT(t)) return LLVMBuildPtrToInt(self->b(), v, LLVMInt64TypeInContext(self->cx->ctx), "");
+        if (IsIntT(t)) return v;
+        if (IsFloatT(t)) return LLVMBuildBitCast(self->b(), v, self->cx->int_type(SizeBits(t)), "");
+        self->fail("not an integer");
+        return v;
+    }
+
+    LLVMValueRef sat(Fx *self, string name, LLVMValueRef f, LLVMTypeRef to)
+    {
+        LLVMTypeRef tys[2] = { to, LLVMTypeOf(f) };
+        LLVMValueRef args[1] = { f };
+        return self->call_intrinsic(name, tys, 2, args, 1);
+    }
+
+    // What Cranelift's `coerce` does: operands of the wrong kind or width are
+    // converted, by value between integers and floats.
+    LLVMValueRef coerce(Fx *self, LLVMValueRef v, LLVMTypeRef t)
+    {
+        LLVMTypeRef vt = LLVMTypeOf(v);
+        if (vt == t) return v;
+        LLVMBuilderRef b = self->b();
+        LLVMTypeRef i64t = LLVMInt64TypeInContext(self->cx->ctx);
+        if (IsFloatT(vt) && IsFloatT(t)) {
+            if (SizeBits(t) > SizeBits(vt)) return LLVMBuildFPExt(b, v, t, "");
+            return LLVMBuildFPTrunc(b, v, t, "");
+        }
+        if (IsIntT(vt) && IsFloatT(t)) return LLVMBuildSIToFP(b, v, t, "");
+        if (IsPtrT(vt) && IsFloatT(t)) return LLVMBuildSIToFP(b, self->as_int(v), t, "");
+        if (IsFloatT(vt) && IsIntT(t)) return self->sat("llvm.fptosi.sat", v, t);
+        if (IsIntT(vt) && IsIntT(t)) {
+            if (LLVMGetIntTypeWidth(t) > LLVMGetIntTypeWidth(vt)) return LLVMBuildZExt(b, v, t, "");
+            return LLVMBuildTrunc(b, v, t, "");
+        }
+        if (IsIntT(vt) && IsPtrT(t)) return LLVMBuildIntToPtr(b, self->coerce(v, i64t), t, "");
+        if (IsFloatT(vt) && IsPtrT(t)) return self->coerce(self->sat("llvm.fptosi.sat", v, i64t), t);
+        if (IsPtrT(vt) && IsIntT(t)) return self->coerce(LLVMBuildPtrToInt(b, v, i64t, ""), t);
+        if (SizeBits(vt) == SizeBits(t) && SizeBits(t) > 0) return LLVMBuildBitCast(b, v, t, "");
+        self->fail("cannot convert " + Message(LLVMPrintTypeToString(vt)) + " to " + Message(LLVMPrintTypeToString(t)));
+        return LLVMGetUndef(t);
+    }
+
+    LLVMValueRef ptr_of(Fx *self, ir::Val v)
+    {
+        LLVMTypeRef p = self->cx->ptr();
+        return self->coerce(self->val(v, p), p);
+    }
+
+    LLVMValueRef typed(Fx *self, ir::Val v, LLVMTypeRef t) { return self->coerce(self->val(v, t), t); }
+
+    LLVMValueRef index(Fx *self, ir::Val v)
+    {
+        LLVMTypeRef t = LLVMInt64TypeInContext(self->cx->ctx);
+        return self->coerce(self->val(v, t), t);
+    }
+
+    // A local declared `volatile`, whatever reached it.
+    bool is_volatile(Fx *self, ir::Val p)
+    {
+        if (p.kind != ir::ValKind::Local) return false;
+        for (usize i = 0; i < self->f.volatile_slots.size; i++) {
+            if (self->f.volatile_slots[i] == p.id) return true;
+        }
+        return false;
+    }
+
+    bool is_f80(Fx *self, ir::Val v)
+    {
+        if (v.kind == ir::ValKind::F80) return true;
+        u32 t = self->type_of(v);
+        return t != 0 && self->cx->m->types[t - 1].kind == ir::TypeKind::Float80;
+    }
+
+    bool is_f80_store(Fx *self, ir::Val val, ir::Val ptr)
+    {
+        if (self->is_f80(val)) return true;
+        u32 t = self->type_of(ptr);
+        if (t == 0) return false;
+        ir::Type pt = self->cx->m->types[t - 1];
+        bool to_f80 = pt.kind == ir::TypeKind::Pointer && self->cx->m->types[pt.elem].kind == ir::TypeKind::Float80;
+        return to_f80 && val.kind == ir::ValKind::Float;
+    }
+
+    LLVMValueRef bool_i8(Fx *self, LLVMValueRef c)
+    {
+        return LLVMBuildZExt(self->b(), c, LLVMInt8TypeInContext(self->cx->ctx), "");
+    }
+
+    // `v != 0` as an `i1`.
+    LLVMValueRef truth(Fx *self, LLVMValueRef v)
+    {
+        LLVMValueRef i = self->as_int(v);
+        return LLVMBuildICmp(self->b(), LLVMIntPredicate::LLVMIntNE, i, LLVMConstNull(LLVMTypeOf(i)), "");
+    }
+
+    // ── Parameters ──────────────────────────────────────────────────────────
+
+    void bind_params(Fx *self)
+    {
+        Cx *cx = self->cx;
+        ir::Type sig = cx->m->types[self->f.sig];
+        ir::ArgRegs regs = ir::NewArgRegs(cx->o->ptr_size, sig.cc);
+        u32 next = 0;
+        u32 nparams = LLVMCountParams(self->lf);
+        for (u32 i = 0; i < (u32)self->f.params.size; i++) {
+            u32 pty = self->f.params[i].ty;
+            ir::ParamPass pass = regs.next(cx->m, pty);
+            u32 id = ir::PARAM_VAL_BASE + i;
+            if (pass.kind == ir::PassKind::Direct) {
+                u64 size = ir::SizeOf(cx->m, pty);
+                u64 align = ir::AlignOf(cx->m, pty);
+                LLVMValueRef addr = self->slot((u32)size, (u32)(align > 0 ? align : 1));
+                for (u32 c = 0; c < pass.n; c++) {
+                    if (next < nparams) self->store_chunk(LLVMGetParam(self->lf, next), addr, pass.chunks[c]);
+                    next++;
+                }
+                self->set(id, addr);
+            } else {
+                // A by-reference aggregate (Microsoft x64) is the copy's address.
+                if (next < nparams) self->set(id, LLVMGetParam(self->lf, next));
+                next++;
+            }
+        }
+    }
+
+    // The slot of VLA `id`'s saved stack pointer, null from function entry.
+    LLVMValueRef vla_save(Fx *self, u32 id)
+    {
+        if (id < self->vla_saves.size && self->vla_saves[id] != NULL) return self->vla_saves[id];
+        LLVMValueRef p = self->slot(8, 8);
+        LLVMBasicBlockRef here = LLVMGetInsertBlock(self->b());
+        LLVMPositionBuilderAtEnd(self->b(), self->entry);
+        LLVMBuildStore(self->b(), LLVMConstNull(self->cx->ptr()), p);
+        if (here != NULL) LLVMPositionBuilderAtEnd(self->b(), here);
+        while (self->vla_saves.size <= id) self->vla_saves.add(NULL);
+        self->vla_saves[id] = p;
+        return p;
+    }
+
+    // ── Instructions ────────────────────────────────────────────────────────
+
+    void instr(Fx *self, ir::Instr in)
+    {
+        Cx *cx = self->cx;
+        LLVMBuilderRef b = self->b();
+        ir::Op op = in.op;
+        if (op == ir::Op::Alloca || op == ir::Op::VaEnd || op == ir::Op::SrcLine || op == ir::Op::DbgVar) {
+            // Stack objects are made at entry; lines and variables are -g's
+            // (debug.sic).
+            return;
+        }
+        if (op == ir::Op::Load || op == ir::Op::LoadReadonly || op == ir::Op::VolatileLoad) {
+            bool vol = op == ir::Op::VolatileLoad || self->is_volatile(in.a);
+            LLVMValueRef p = self->ptr_of(in.a);
+            LLVMValueRef v = self->load(cx->operand_type(in.ty), p);
+            if (vol) LLVMSetVolatile(v, 1);
+            self->set(in.dest, v);
+            return;
+        }
+        if (op == ir::Op::Store || op == ir::Op::VolatileStore) {
+            bool vol = op == ir::Op::VolatileStore || self->is_volatile(in.b);
+            LLVMValueRef p = self->ptr_of(in.b);
+            if (self->is_f80_store(in.a, in.b)) {
+                LLVMValueRef x = self->typed(in.a, LLVMX86FP80TypeInContext(cx->ctx));
+                LLVMValueRef st = LLVMBuildStore(b, x, p);
+                LLVMSetAlignment(st, 1);
+                if (vol) LLVMSetVolatile(st, 1);
+                return;
+            }
+            LLVMTypeRef slot = self->slot_type(in.b);
+            LLVMTypeRef hint = slot;
+            if (hint == NULL) {
+                u32 st = ir::StoreType(cx->m, &self->vt, in.a);
+                hint = st != 0 ? cx->operand_type(st - 1) : LLVMInt32TypeInContext(cx->ctx);
+            }
+            LLVMValueRef v = self->val(in.a, hint);
+            if (slot != NULL && IsIntT(LLVMTypeOf(v)) && IsIntT(slot)) v = self->coerce(v, slot);
+            LLVMValueRef st = LLVMBuildStore(b, v, p);
+            LLVMSetAlignment(st, 1);
+            if (vol) LLVMSetVolatile(st, 1);
+            return;
+        }
+        if (op == ir::Op::AtomicLoad) {
+            LLVMValueRef p = self->ptr_of(in.a);
+            LLVMTypeRef t = cx->value_type(in.ty);
+            LLVMValueRef v = LLVMBuildLoad2(b, t, p, "");
+            LLVMSetOrdering(v, LLVMAtomicOrdering::LLVMAtomicOrderingSequentiallyConsistent);
+            LLVMSetAlignment(v, SizeBits(t) / 8);
+            self->set(in.dest, v);
+            return;
+        }
+        if (op == ir::Op::AtomicStore) {
+            LLVMValueRef p = self->ptr_of(in.a);
+            LLVMTypeRef t = cx->value_type(in.ty);
+            LLVMValueRef v = self->typed(in.b, t);
+            LLVMValueRef st = LLVMBuildStore(b, v, p);
+            LLVMSetOrdering(st, LLVMAtomicOrdering::LLVMAtomicOrderingSequentiallyConsistent);
+            LLVMSetAlignment(st, SizeBits(t) / 8);
+            return;
+        }
+        if (op == ir::Op::Fence) {
+            LLVMBuildFence(b, LLVMAtomicOrdering::LLVMAtomicOrderingSequentiallyConsistent, 0, "");
+            return;
+        }
+        if (op == ir::Op::AtomicRmw) {
+            LLVMValueRef p = self->ptr_of(in.a);
+            LLVMTypeRef t = self->atomic_int(in.ty);
+            LLVMValueRef v = self->typed(in.b, t);
+            LLVMAtomicRMWBinOp o = LLVMAtomicRMWBinOp::LLVMAtomicRMWBinOpAdd;
+            if (in.sub == 1) o = LLVMAtomicRMWBinOp::LLVMAtomicRMWBinOpSub;
+            else if (in.sub == 2) o = LLVMAtomicRMWBinOp::LLVMAtomicRMWBinOpAnd;
+            else if (in.sub == 3) o = LLVMAtomicRMWBinOp::LLVMAtomicRMWBinOpOr;
+            else if (in.sub == 4) o = LLVMAtomicRMWBinOp::LLVMAtomicRMWBinOpXor;
+            else if (in.sub == 5) o = LLVMAtomicRMWBinOp::LLVMAtomicRMWBinOpXchg;
+            LLVMValueRef old = LLVMBuildAtomicRMW(b, o, p, v, LLVMAtomicOrdering::LLVMAtomicOrderingSequentiallyConsistent, 0);
+            self->set(in.dest, old);
+            return;
+        }
+        if (op == ir::Op::AtomicCas) {
+            LLVMValueRef p = self->ptr_of(in.a);
+            LLVMTypeRef t = self->atomic_int(in.ty);
+            LLVMValueRef e = self->typed(in.b, t);
+            LLVMValueRef d = self->typed(in.c, t);
+            LLVMValueRef r = LLVMBuildAtomicCmpXchg(b, p, e, d, LLVMAtomicOrdering::LLVMAtomicOrderingSequentiallyConsistent,
+                                                    LLVMAtomicOrdering::LLVMAtomicOrderingSequentiallyConsistent, 0);
+            self->set(in.dest, LLVMBuildExtractValue(b, r, 0, ""));
+            return;
+        }
+        if (op == ir::Op::BinOp) {
+            self->set(in.dest, self->binop(in.sub, in.a, in.b, cx->operand_type(in.ty)));
+            return;
+        }
+        if (op == ir::Op::UnaryOp) {
+            LLVMTypeRef t = cx->value_type(in.ty);
+            LLVMValueRef v = self->typed(in.a, t);
+            LLVMValueRef r = NULL;
+            if (in.sub == UN_NEG) r = LLVMBuildNeg(b, self->as_int(v), "");
+            else if (in.sub == UN_FNEG) r = LLVMBuildFNeg(b, v, "");
+            else if (in.sub == UN_NOT) r = LLVMBuildNot(b, self->as_int(v), "");
+            else if (in.sub == UN_BOOLNOT) {
+                LLVMValueRef i = self->as_int(v);
+                r = self->bool_i8(LLVMBuildICmp(b, LLVMIntPredicate::LLVMIntEQ, i, LLVMConstNull(LLVMTypeOf(i)), ""));
+            } else if (in.sub == UN_CLZ || in.sub == UN_CTZ) {
+                LLVMValueRef i = self->as_int(v);
+                LLVMTypeRef tys[1] = { LLVMTypeOf(i) };
+                LLVMValueRef args[2] = { i, LLVMConstNull(LLVMInt1TypeInContext(cx->ctx)) };
+                r = self->call_intrinsic(in.sub == UN_CLZ ? "llvm.ctlz" : "llvm.cttz", tys, 1, args, 2);
+            } else {
+                LLVMValueRef i = self->as_int(v);
+                LLVMTypeRef tys[1] = { LLVMTypeOf(i) };
+                LLVMValueRef args[1] = { i };
+                r = self->call_intrinsic("llvm.ctpop", tys, 1, args, 1);
+            }
+            self->set(in.dest, r);
+            return;
+        }
+        if (op == ir::Op::Cast) {
+            LLVMTypeRef dst = cx->value_type(in.ty);
+            LLVMTypeRef hint = dst;
+            if (in.sub == CAST_SITOFP || in.sub == CAST_UITOFP) hint = LLVMInt64TypeInContext(cx->ctx);
+            else if (in.sub == CAST_FPTOSI || in.sub == CAST_FPTOUI || in.sub == CAST_FPEXT || in.sub == CAST_FPTRUNC)
+                hint = LLVMDoubleTypeInContext(cx->ctx);
+            self->set(in.dest, self->cast(self->val(in.a, hint), in.sub, dst));
+            return;
+        }
+        if (op == ir::Op::Cmp) {
+            self->set(in.dest, self->cmp(in.sub, in.a, in.b, cx->operand_type(in.ty)));
+            return;
+        }
+        if (op == ir::Op::Call) {
+            LLVMValueRef f = self->callee(in.a);
+            bool has_dest = (in.flags & ir::HAS_DEST) != 0;
+            if (f == NULL) {
+                if (has_dest) self->set(in.dest, LLVMConstNull(cx->value_type(in.ty)));
+                return;
+            }
+            u32 sig = in.a.kind == ir::ValKind::Func ? cx->m->functions[in.a.id].sig : cx->m->externs[in.a.id].sig;
+            self->call(f, sig, in.args, has_dest, in.dest);
+            return;
+        }
+        if (op == ir::Op::CallIndirect) {
+            LLVMValueRef p = self->ptr_of(in.a);
+            self->call(p, in.ty2, in.args, (in.flags & ir::HAS_DEST) != 0, in.dest);
+            return;
+        }
+        if (op == ir::Op::GetElemPtr) {
+            LLVMValueRef base = self->ptr_of(in.a);
+            LLVMValueRef i = self->index(in.b);
+            if (in.imm > 1) i = LLVMBuildMul(b, i, LLVMConstInt(LLVMInt64TypeInContext(cx->ctx), in.imm, 0), "");
+            self->set(in.dest, self->gep(base, i));
+            return;
+        }
+        if (op == ir::Op::GetFieldPtr) {
+            self->set(in.dest, self->gep_const(self->ptr_of(in.a), in.imm2));
+            return;
+        }
+        if (op == ir::Op::PtrOffset) {
+            LLVMValueRef base = self->ptr_of(in.a);
+            self->set(in.dest, self->gep(base, self->index(in.b)));
+            return;
+        }
+        if (op == ir::Op::Select) {
+            LLVMTypeRef t = cx->operand_type(in.ty);
+            LLVMValueRef c = self->truth(self->val(in.a, LLVMInt8TypeInContext(cx->ctx)));
+            LLVMValueRef x = self->typed(in.b, t);
+            LLVMValueRef y = self->typed(in.c, t);
+            self->set(in.dest, LLVMBuildSelect(b, c, x, y, ""));
+            return;
+        }
+        if (op == ir::Op::MemCopy) {
+            LLVMValueRef d = self->ptr_of(in.a);
+            LLVMValueRef s = self->ptr_of(in.b);
+            // May overlap: a struct assigned to itself.
+            LLVMBuildMemMove(b, d, 1, s, 1, LLVMConstInt(LLVMInt64TypeInContext(cx->ctx), in.imm, 0));
+            return;
+        }
+        if (op == ir::Op::MemSet) {
+            LLVMValueRef d = self->ptr_of(in.a);
+            LLVMValueRef v = self->typed(in.b, LLVMInt8TypeInContext(cx->ctx));
+            LLVMBuildMemSet(b, d, v, LLVMConstInt(LLVMInt64TypeInContext(cx->ctx), in.imm, 0), 1);
+            return;
+        }
+        if (op == ir::Op::VlaAlloc) {
+            // A VLA on the stack, as GCC: the stack pointer saved before it is
+            // restored at the end of its scope (VlaFree).
+            LLVMValueRef save = self->vla_save(in.dest);
+            LLVMTypeRef ptys[1] = { cx->ptr() };
+            LLVMValueRef sp = self->call_intrinsic("llvm.stacksave", ptys, 1, NULL, 0);
+            self->store(save, sp);
+            LLVMValueRef n = self->typed(in.a, LLVMInt64TypeInContext(cx->ctx));
+            LLVMValueRef p = LLVMBuildArrayAlloca(b, LLVMInt8TypeInContext(cx->ctx), n, "");
+            LLVMSetAlignment(p, 16);
+            LLVMBuildMemSet(b, p, LLVMConstNull(LLVMInt8TypeInContext(cx->ctx)), n, 16);
+            self->set(in.dest, p);
+            return;
+        }
+        if (op == ir::Op::VlaFree) {
+            LLVMValueRef save = self->vla_save((u32)in.imm);
+            LLVMValueRef sp = self->load(cx->ptr(), save);
+            LLVMValueRef isset = LLVMBuildIsNotNull(b, sp, "");
+            LLVMBasicBlockRef restore = LLVMAppendBasicBlockInContext(cx->ctx, self->lf, "");
+            LLVMBasicBlockRef join = LLVMAppendBasicBlockInContext(cx->ctx, self->lf, "");
+            LLVMBuildCondBr(b, isset, restore, join);
+            LLVMPositionBuilderAtEnd(b, restore);
+            LLVMTypeRef ptys[1] = { cx->ptr() };
+            LLVMValueRef f = self->intrinsic("llvm.stackrestore", ptys, 1);
+            LLVMValueRef args[1] = { sp };
+            if (f != NULL) LLVMBuildCall2(b, LLVMGlobalGetValueType(f), f, args, 1, "");
+            LLVMBuildBr(b, join);
+            LLVMPositionBuilderAtEnd(b, join);
+            return;
+        }
+        if (op == ir::Op::InlineAsm) {
+            self->inline_asm(self->f.asms[(u32)in.imm]);
+            return;
+        }
+        if (op == ir::Op::DynAlloca) {
+            // `alloca`: until the function returns.
+            LLVMValueRef n = self->typed(in.a, LLVMInt64TypeInContext(cx->ctx));
+            LLVMValueRef p = LLVMBuildArrayAlloca(b, LLVMInt8TypeInContext(cx->ctx), n, "");
+            LLVMSetAlignment(p, 16);
+            self->zero_fill(p, n, 16);
+            self->set(in.dest, p);
+            return;
+        }
+        if (op == ir::Op::BSwap) {
+            LLVMTypeRef t = cx->value_type(in.ty);
+            LLVMValueRef v = self->typed(in.a, t);
+            if (SizeBits(t) > 8) {
+                LLVMTypeRef tys[1] = { t };
+                LLVMValueRef args[1] = { v };
+                v = self->call_intrinsic("llvm.bswap", tys, 1, args, 1);
+            }
+            self->set(in.dest, v);
+            return;
+        }
+        if (op == ir::Op::Simd || op == ir::Op::VecMoveMask) {
+            self->fail("SIMD is not in the SIC LLVM back end yet (sic/design/llvm.md, step 6)");
+            return;
+        }
+        if (op == ir::Op::VaStart) {
+            LLVMValueRef p = self->ptr_of(in.a);
+            if (cx->m->types[self->f.sig].variadic) {
+                LLVMTypeRef ptys[1] = { cx->ptr() };
+                LLVMValueRef f = self->intrinsic("llvm.va_start", ptys, 1);
+                LLVMValueRef args[1] = { p };
+                if (f != NULL) LLVMBuildCall2(b, LLVMGlobalGetValueType(f), f, args, 1, "");
+            }
+            return;
+        }
+        if (op == ir::Op::VaArg) {
+            self->set(in.dest, self->va_next(in.a, in.ty));
+            return;
+        }
+        if (op == ir::Op::ReturnAddress || op == ir::Op::FrameAddress) {
+            LLVMValueRef args[1] = { LLVMConstNull(LLVMInt32TypeInContext(cx->ctx)) };
+            LLVMTypeRef ptys[1] = { cx->ptr() };
+            if (op == ir::Op::ReturnAddress) self->set(in.dest, self->call_intrinsic("llvm.returnaddress", NULL, 0, args, 1));
+            else self->set(in.dest, self->call_intrinsic("llvm.frameaddress", ptys, 1, args, 1));
+            return;
+        }
+        self->fail(std::Fmt("instruction {} has no LLVM form", (u32)op));
+    }
+
+    LLVMTypeRef atomic_int(Fx *self, u32 ty)
+    {
+        LLVMTypeRef t = self->cx->value_type(ty);
+        return IsPtrT(t) ? LLVMInt64TypeInContext(self->cx->ctx) : t;
+    }
+
+    // GNU inline assembly as LLVM's: a call of the asm, whose register outputs
+    // (one value, or a struct of them) are stored through the outputs.
+    void inline_asm(Fx *self, ir::Asm a)
+    {
+        Cx *cx = self->cx;
+        ir::Module *m = cx->m;
+        string tmpl = m->strings[a.template];
+        string cons = m->strings[a.constraints];
+        list<LLVMTypeRef> out_tys;
+        for (u32 i = 0; i < a.outputs.count; i++)
+            out_tys.add(self->asm_type(self->f.asm_operands[a.outputs.first + i].ty));
+        list<LLVMTypeRef> tys;
+        list<LLVMValueRef> vals;
+        for (u32 i = 0; i < a.args.count; i++) {
+            ir::AsmOperand o = self->f.asm_operands[a.args.first + i];
+            if (o.has_elem) {
+                tys.add(cx->ptr());
+                vals.add(self->ptr_of(o.v));
+                continue;
+            }
+            LLVMTypeRef t = self->asm_type(o.ty);
+            ir::TypeKind k = m->types[o.ty].kind;
+            LLVMValueRef v = NULL;
+            if (k == ir::TypeKind::Array || k == ir::TypeKind::Struct || k == ir::TypeKind::Union) {
+                // An aggregate (a vector) is its address in the IR: its value.
+                v = self->load(t, self->ptr_of(o.v));
+            } else {
+                v = self->typed(o.v, t);
+            }
+            tys.add(t);
+            vals.add(v);
+        }
+        LLVMTypeRef ret = LLVMVoidTypeInContext(cx->ctx);
+        if (out_tys.size == 1) {
+            ret = out_tys[0];
+        } else if (out_tys.size > 1) {
+            LLVMTypeRef *ot = TypeArray(&out_tys);
+            ret = LLVMStructTypeInContext(cx->ctx, ot, (u32)out_tys.size, 0);
+            del ot;
+        }
+        LLVMTypeRef *pt = TypeArray(&tys);
+        LLVMTypeRef fn_ty = LLVMFunctionType(ret, pt, (u32)tys.size, 0);
+        del pt;
+        LLVMValueRef asm_v = LLVMGetInlineAsm(fn_ty, cx->c(tmpl), tmpl.size, cx->c(cons), cons.size, 1, 0,
+                                              LLVMInlineAsmDialect::LLVMInlineAsmDialectATT, 0);
+        LLVMValueRef *av = ValueArray(&vals);
+        LLVMValueRef site = LLVMBuildCall2(self->b(), fn_ty, asm_v, av, (u32)vals.size, "");
+        del av;
+        u32 kind = LLVMGetEnumAttributeKindForName("elementtype", 11);
+        for (u32 i = 0; i < a.args.count; i++) {
+            ir::AsmOperand o = self->f.asm_operands[a.args.first + i];
+            if (o.has_elem)
+                LLVMAddCallSiteAttribute(site, i + 1, LLVMCreateTypeAttribute(cx->ctx, kind, self->mem_type(o.elem)));
+        }
+        if (out_tys.size == 0) return;
+        for (u32 i = 0; i < a.outputs.count; i++) {
+            LLVMValueRef v = out_tys.size == 1 ? site : LLVMBuildExtractValue(self->b(), site, i, "");
+            // Of the slot's alignment, not the vector's.
+            self->store(self->ptr_of(self->f.asm_operands[a.outputs.first + i].v), v);
+        }
+    }
+
+    LLVMValueRef binop(Fx *self, u8 op, ir::Val lhs, ir::Val rhs, LLVMTypeRef t)
+    {
+        // Pointer arithmetic is integer arithmetic, an addition a GEP.
+        if (IsPtrT(t)) {
+            LLVMValueRef l = self->typed(lhs, t);
+            LLVMTypeRef i64t = LLVMInt64TypeInContext(self->cx->ctx);
+            if (op == BIN_ADD) return self->gep(l, self->typed(rhs, i64t));
+            LLVMValueRef li = self->as_int(l);
+            LLVMValueRef v = self->binop_values(op, li, self->typed(rhs, i64t), i64t);
+            return self->coerce(v, t);
+        }
+        LLVMValueRef l = self->typed(lhs, t);
+        LLVMValueRef r = self->typed(rhs, t);
+        return self->binop_values(op, l, r, t);
+    }
+
+    // The divisor of `x op y` made safe to divide by: a division by zero, and
+    // `INT_MIN / -1`, trap (LLVM would optimize on them), and `INT_MIN % -1`
+    // is 0, as on Cranelift. A constant divisor that can't fault needs no test.
+    LLVMValueRef divisor(Fx *self, u8 op, LLVMValueRef x, LLVMValueRef y)
+    {
+        LLVMBuilderRef b = self->b();
+        LLVMTypeRef t = LLVMTypeOf(y);
+        bool is_signed = op == BIN_SDIV || op == BIN_SREM;
+        if (LLVMIsAConstantInt(y) != NULL) {
+            i64 c = LLVMConstIntGetSExtValue(y);
+            if (c != 0 && !(is_signed && c == -1)) return y;
+        }
+        LLVMValueRef trap = LLVMBuildICmp(b, LLVMIntPredicate::LLVMIntEQ, y, LLVMConstNull(t), "");
+        if (is_signed) {
+            u32 bits = LLVMGetIntTypeWidth(t);
+            // (sic-llvm builds the minimum as a u64 shift, which wraps past 64.)
+            LLVMValueRef min = LLVMConstInt(t, (u64)1 << ((bits - 1) & 63), 0);
+            LLVMValueRef a = LLVMBuildICmp(b, LLVMIntPredicate::LLVMIntEQ, x, min, "");
+            LLVMValueRef c = LLVMBuildICmp(b, LLVMIntPredicate::LLVMIntEQ, y, LLVMConstAllOnes(t), "");
+            LLVMValueRef ovf = LLVMBuildAnd(b, a, c, "");
+            if (op == BIN_SDIV) trap = LLVMBuildOr(b, trap, ovf, "");
+            else y = LLVMBuildSelect(b, ovf, LLVMConstInt(t, 1, 0), y, "");
+        }
+        LLVMBasicBlockRef fault = LLVMAppendBasicBlockInContext(self->cx->ctx, self->lf, "div.fault");
+        LLVMBasicBlockRef ok = LLVMAppendBasicBlockInContext(self->cx->ctx, self->lf, "div.ok");
+        LLVMBuildCondBr(b, trap, fault, ok);
+        LLVMPositionBuilderAtEnd(b, fault);
+        LLVMValueRef f = self->intrinsic("llvm.trap", NULL, 0);
+        if (f != NULL) LLVMBuildCall2(b, LLVMGlobalGetValueType(f), f, NULL, 0, "");
+        LLVMBuildUnreachable(b);
+        LLVMPositionBuilderAtEnd(b, ok);
+        return y;
+    }
+
+    LLVMValueRef binop_values(Fx *self, u8 op, LLVMValueRef l, LLVMValueRef r, LLVMTypeRef t)
+    {
+        LLVMBuilderRef b = self->b();
+        LLVMTypeRef lt = LLVMTypeOf(l);
+        LLVMTypeRef rt = LLVMTypeOf(r);
+        if (IsIntT(lt) && IsIntT(rt)) {
+            if (op == BIN_ADD) return LLVMBuildAdd(b, l, r, "");
+            if (op == BIN_SUB) return LLVMBuildSub(b, l, r, "");
+            if (op == BIN_MUL) return LLVMBuildMul(b, l, r, "");
+            if (op == BIN_SDIV || op == BIN_UDIV || op == BIN_SREM || op == BIN_UREM) {
+                LLVMValueRef y = self->divisor(op, l, r);
+                if (op == BIN_SDIV) return LLVMBuildSDiv(b, l, y, "");
+                if (op == BIN_UDIV) return LLVMBuildUDiv(b, l, y, "");
+                if (op == BIN_SREM) return LLVMBuildSRem(b, l, y, "");
+                return LLVMBuildURem(b, l, y, "");
+            }
+            if (op == BIN_AND) return LLVMBuildAnd(b, l, r, "");
+            if (op == BIN_OR) return LLVMBuildOr(b, l, r, "");
+            if (op == BIN_XOR) return LLVMBuildXor(b, l, r, "");
+            if (op == BIN_SHL || op == BIN_ASHR || op == BIN_LSHR) {
+                // A shift count is taken modulo the width: at or over it, LLVM
+                // has no defined result, and C code that does it expects x86's.
+                u64 w = LLVMGetIntTypeWidth(lt);
+                LLVMValueRef n = LLVMBuildAnd(b, r, LLVMConstInt(lt, w - 1, 0), "");
+                if (op == BIN_SHL) return LLVMBuildShl(b, l, n, "");
+                if (op == BIN_ASHR) return LLVMBuildAShr(b, l, n, "");
+                return LLVMBuildLShr(b, l, n, "");
+            }
+            if (op == BIN_ROTL || op == BIN_ROTL + 1) {
+                LLVMTypeRef tys[1] = { t };
+                LLVMValueRef args[3] = { l, l, r };
+                return self->call_intrinsic(op == BIN_ROTL ? "llvm.fshl" : "llvm.fshr", tys, 1, args, 3);
+            }
+            self->fail(std::Fmt("operator {} on integers", op));
+            return l;
+        }
+        if (IsFloatT(lt) && IsFloatT(rt)) {
+            if (op == BIN_FADD) return LLVMBuildFAdd(b, l, r, "");
+            if (op == BIN_FSUB) return LLVMBuildFSub(b, l, r, "");
+            if (op == BIN_FMUL) return LLVMBuildFMul(b, l, r, "");
+            if (op == BIN_FDIV) return LLVMBuildFDiv(b, l, r, "");
+            if (op == BIN_FREM) {
+                // As the Cranelift back end: a - trunc(a / b) * b, no libm.
+                LLVMValueRef q = LLVMBuildFDiv(b, l, r, "");
+                LLVMTypeRef tys[1] = { t };
+                LLVMValueRef args[1] = { q };
+                LLVMValueRef tr = self->call_intrinsic("llvm.trunc", tys, 1, args, 1);
+                LLVMValueRef p = LLVMBuildFMul(b, tr, r, "");
+                return LLVMBuildFSub(b, l, p, "");
+            }
+            self->fail(std::Fmt("operator {} on floats", op));
+            return l;
+        }
+        if (IsVecT(lt) && IsVecT(rt)) {
+            if (IsIntT(LLVMGetElementType(lt))) {
+                if (op == BIN_ADD) return LLVMBuildAdd(b, l, r, "");
+                if (op == BIN_SUB) return LLVMBuildSub(b, l, r, "");
+                if (op == BIN_MUL) return LLVMBuildMul(b, l, r, "");
+                if (op == BIN_AND) return LLVMBuildAnd(b, l, r, "");
+                if (op == BIN_OR) return LLVMBuildOr(b, l, r, "");
+                if (op == BIN_XOR) return LLVMBuildXor(b, l, r, "");
+                self->fail(std::Fmt("operator {} on vectors", op));
+                return l;
+            }
+            if (op == BIN_AND || op == BIN_OR || op == BIN_XOR) {
+                // Bitwise on float lanes: the same bits as integers.
+                u32 lanes = LLVMGetVectorSize(lt);
+                LLVMTypeRef it = LLVMVectorType(self->cx->int_type(SizeBits(t) / lanes), lanes);
+                LLVMValueRef p = LLVMBuildBitCast(b, l, it, "");
+                LLVMValueRef q = LLVMBuildBitCast(b, r, it, "");
+                return LLVMBuildBitCast(b, self->binop_values(op, p, q, it), t, "");
+            }
+            if (op == BIN_FADD) return LLVMBuildFAdd(b, l, r, "");
+            if (op == BIN_FSUB) return LLVMBuildFSub(b, l, r, "");
+            if (op == BIN_FMUL) return LLVMBuildFMul(b, l, r, "");
+            if (op == BIN_FDIV) return LLVMBuildFDiv(b, l, r, "");
+            self->fail(std::Fmt("operator {} on float vectors", op));
+            return l;
+        }
+        self->fail(std::Fmt("operator {} of mismatched values", op));
+        return l;
+    }
+
+    LLVMValueRef cmp(Fx *self, u8 op, ir::Val lhs, ir::Val rhs, LLVMTypeRef t)
+    {
+        LLVMBuilderRef b = self->b();
+        LLVMValueRef l = self->typed(lhs, t);
+        LLVMValueRef r = self->typed(rhs, t);
+        LLVMIntPredicate ip = LLVMIntPredicate::LLVMIntEQ;
+        if (op == 1) ip = LLVMIntPredicate::LLVMIntNE;
+        else if (op == 2) ip = LLVMIntPredicate::LLVMIntSLT;
+        else if (op == 3) ip = LLVMIntPredicate::LLVMIntSLE;
+        else if (op == 4) ip = LLVMIntPredicate::LLVMIntSGT;
+        else if (op == 5) ip = LLVMIntPredicate::LLVMIntSGE;
+        else if (op == 6) ip = LLVMIntPredicate::LLVMIntULT;
+        else if (op == 7) ip = LLVMIntPredicate::LLVMIntULE;
+        else if (op == 8) ip = LLVMIntPredicate::LLVMIntUGT;
+        else if (op == 9) ip = LLVMIntPredicate::LLVMIntUGE;
+        LLVMRealPredicate fp = LLVMRealPredicate::LLVMRealOEQ;
+        // C's `!=`: true when either side is NaN.
+        if (op == 11) fp = LLVMRealPredicate::LLVMRealUNE;
+        else if (op == 12) fp = LLVMRealPredicate::LLVMRealOLT;
+        else if (op == 13) fp = LLVMRealPredicate::LLVMRealOLE;
+        else if (op == 14) fp = LLVMRealPredicate::LLVMRealOGT;
+        else if (op == 15) fp = LLVMRealPredicate::LLVMRealOGE;
+        LLVMTypeRef lt = LLVMTypeOf(l);
+        LLVMTypeRef rt = LLVMTypeOf(r);
+        if (IsIntT(lt) && IsIntT(rt)) return self->bool_i8(LLVMBuildICmp(b, ip, l, r, ""));
+        if (IsPtrT(lt) && IsPtrT(rt)) {
+            LLVMValueRef x = self->as_int(l);
+            LLVMValueRef y = self->as_int(r);
+            return self->bool_i8(LLVMBuildICmp(b, ip, x, y, ""));
+        }
+        if (IsFloatT(lt) && IsFloatT(rt)) return self->bool_i8(LLVMBuildFCmp(b, fp, l, r, ""));
+        if (IsVecT(lt) && IsVecT(rt)) {
+            // A lane mask: all ones where it holds.
+            LLVMValueRef mk = IsFloatT(LLVMGetElementType(lt)) ? LLVMBuildFCmp(b, fp, l, r, "") : LLVMBuildICmp(b, ip, l, r, "");
+            u32 lanes = LLVMGetVectorSize(lt);
+            LLVMTypeRef it = LLVMVectorType(self->cx->int_type(SizeBits(t) / lanes), lanes);
+            return LLVMBuildBitCast(b, LLVMBuildSExt(b, mk, it, ""), t, "");
+        }
+        self->fail("comparison of mismatched values");
+        return self->bool_i8(LLVMConstInt(LLVMInt1TypeInContext(self->cx->ctx), 0, 0));
+    }
+
+    LLVMValueRef cast(Fx *self, LLVMValueRef v, u8 op, LLVMTypeRef dst)
+    {
+        LLVMTypeRef vt = LLVMTypeOf(v);
+        if (vt == dst) return v;
+        LLVMBuilderRef b = self->b();
+        bool intish = op == CAST_SEXT || op == CAST_ZEXT || op == CAST_BOOLTOINT || op == CAST_TRUNC;
+        if (intish && IsIntT(dst) && !IsFloatT(vt)) {
+            LLVMValueRef i = self->as_int(v);
+            u32 from = LLVMGetIntTypeWidth(LLVMTypeOf(i));
+            u32 to = LLVMGetIntTypeWidth(dst);
+            if (to < from) return LLVMBuildTrunc(b, i, dst, "");
+            if (to == from) return i;
+            if (op == CAST_SEXT) return LLVMBuildSExt(b, i, dst, "");
+            return LLVMBuildZExt(b, i, dst, "");
+        }
+        if (op == CAST_SITOFP) return LLVMBuildSIToFP(b, self->as_int(v), dst, "");
+        if (op == CAST_UITOFP) return LLVMBuildUIToFP(b, self->as_int(v), dst, "");
+        if (op == CAST_FPTOSI) return self->float_to_int(v, dst, true);
+        if (op == CAST_FPTOUI) return self->float_to_int(v, dst, false);
+        // The rest (and FPExt/FPTrunc, BitCast between double and long double)
+        // convert by value.
+        return self->coerce(v, dst);
+    }
+
+    // A float out of range has no value in LLVM's `fptosi`: saturate, as
+    // Cranelift does. Unsigned, a negative value converts as signed does.
+    LLVMValueRef float_to_int(Fx *self, LLVMValueRef v, LLVMTypeRef dst, bool is_signed)
+    {
+        LLVMBuilderRef b = self->b();
+        u32 w = LLVMGetIntTypeWidth(dst);
+        // As on Cranelift: a 32-bit unsigned result through 64 bits.
+        LLVMTypeRef wide = dst;
+        if (w < 32) wide = LLVMInt32TypeInContext(self->cx->ctx);
+        else if (!is_signed && w == 32) wide = LLVMInt64TypeInContext(self->cx->ctx);
+        LLVMValueRef s = self->sat("llvm.fptosi.sat", v, wide);
+        LLVMValueRef r = s;
+        if (!is_signed && w >= 64) {
+            LLVMValueRef u = self->sat("llvm.fptoui.sat", v, wide);
+            LLVMValueRef neg = LLVMBuildFCmp(b, LLVMRealPredicate::LLVMRealOLT, v, LLVMConstNull(LLVMTypeOf(v)), "");
+            r = LLVMBuildSelect(b, neg, s, u, "");
+        }
+        return self->coerce(r, dst);
+    }
+
+    // ── Calls ───────────────────────────────────────────────────────────────
+
+    void call(Fx *self, LLVMValueRef callee, u32 sig_ty, ir::Range args, bool has_dest, u32 dest)
+    {
+        Cx *cx = self->cx;
+        ir::Module *m = cx->m;
+        ir::Type sig = m->types[sig_ty];
+        u32 named = sig.params.count;
+        list<LLVMValueRef> vals;
+        list<LLVMTypeRef> tys;
+        list<LLVMAttributeRef> attrs;
+        list<u32> attr_at;
+        usize named_tys = 0;
+        ir::ArgRegs regs = ir::NewArgRegs(cx->o->ptr_size, sig.cc);
+        for (u32 i = 0; i < args.count; i++) {
+            ir::Val a = self->f.operands[args.first + i];
+            bool is_named = !sig.variadic || i < named;
+            // A variadic aggregate (typed so by the front end) is passed as a
+            // named one of its type would be.
+            u32 agg = 0;
+            u32 at_ty = self->type_of(a);
+            if (at_ty != 0) {
+                ir::TypeKind k = m->types[at_ty - 1].kind;
+                if (k == ir::TypeKind::Struct || k == ir::TypeKind::Union) agg = at_ty;
+            }
+            bool has_pass = true;
+            ir::ParamPass pass;
+            u32 pty = 0;
+            if (is_named && i < named) {
+                pty = (u32)m->nums[sig.params.first + i];
+                pass = regs.next(m, pty);
+            } else if (agg != 0) {
+                pass = regs.next(m, agg - 1);
+            } else if (self->is_f80(a) && sig.cc == ir::CC_SYSV) {
+                pass.kind = ir::PassKind::X87;
+            } else {
+                has_pass = false;
+            }
+            u32 at = (u32)tys.size;
+            if (!has_pass) {
+                // Variadic, or past a prototype: its natural class, with C's
+                // default promotion of `float`.
+                LLVMValueRef v = self->val(a, LLVMInt64TypeInContext(cx->ctx));
+                if (IsFloatT(LLVMTypeOf(v))) v = self->coerce(v, LLVMDoubleTypeInContext(cx->ctx));
+                regs.note_scalar(IsFloatT(LLVMTypeOf(v)));
+                vals.add(v);
+                tys.add(LLVMTypeOf(v));
+            } else if (pass.kind == ir::PassKind::Scalar) {
+                LLVMTypeRef t = cx->value_type(pty);
+                vals.add(self->typed(a, t));
+                tys.add(t);
+                LLVMAttributeRef x = cx->ext_attr(pty, sig.cc);
+                if (x != NULL) {
+                    attrs.add(x);
+                    attr_at.add(at);
+                }
+            } else if (pass.kind == ir::PassKind::ByRef) {
+                // Microsoft x64: a copy the callee may change, by address.
+                LLVMValueRef src = self->ptr_of(a);
+                u32 al = pass.align > 1 ? pass.align : 1;
+                LLVMValueRef copy = self->slot(pass.size, al);
+                LLVMBuildMemCpy(self->b(), copy, al, src, 1, LLVMConstInt(LLVMInt64TypeInContext(cx->ctx), pass.size, 0));
+                vals.add(copy);
+                tys.add(cx->ptr());
+            } else if (pass.kind == ir::PassKind::ByValStack) {
+                vals.add(self->ptr_of(a));
+                tys.add(cx->ptr());
+                Abi abi;
+                cx->byval_attrs(&abi, at, pass.size, pass.align);
+                for (usize j = 0; j < abi.attrs.size; j++) {
+                    attrs.add(abi.attrs[j]);
+                    attr_at.add(at);
+                }
+            } else if (pass.kind == ir::PassKind::X87) {
+                vals.add(self->typed(a, LLVMX86FP80TypeInContext(cx->ctx)));
+                tys.add(LLVMX86FP80TypeInContext(cx->ctx));
+            } else {
+                LLVMValueRef base = self->ptr_of(a);
+                for (u32 c = 0; c < pass.n; c++) {
+                    vals.add(self->load_chunk(base, pass.chunks[c]));
+                    tys.add(cx->chunk_type(pass.chunks[c]));
+                }
+            }
+            if (i < named) named_tys = tys.size;
+        }
+        LLVMTypeRef fn_ty = NULL;
+        if (sig.variadic) {
+            list<LLVMTypeRef> first;
+            for (usize j = 0; j < named_tys; j++) first.add(tys[j]);
+            fn_ty = cx->fn_type(sig.elem, &first, true, sig.cc);
+        } else {
+            fn_ty = cx->fn_type(sig.elem, &tys, false, sig.cc);
+        }
+        LLVMValueRef *av = ValueArray(&vals);
+        LLVMValueRef site = LLVMBuildCall2(self->b(), fn_ty, callee, av, (u32)vals.size, "");
+        del av;
+        for (usize j = 0; j < attrs.size; j++) LLVMAddCallSiteAttribute(site, attr_at[j] + 1, attrs[j]);
+        LLVMAttributeRef sr = cx->sret_attr(sig.elem, sig.cc);
+        if (sr != NULL) LLVMAddCallSiteAttribute(site, 1, sr);
+        LLVMAttributeRef x = cx->ext_attr(sig.elem, sig.cc);
+        if (x != NULL) LLVMAddCallSiteAttribute(site, 0, x);
+        if (sig.cc == ir::CC_WIN64) LLVMSetInstructionCallConv(site, 79);
+        if (has_dest) self->bind_result(site, sig.elem, sig.cc, dest);
+    }
+
+    void bind_result(Fx *self, LLVMValueRef v, u32 ret, u8 cc, u32 d)
+    {
+        Cx *cx = self->cx;
+        if (KindOf(LLVMTypeOf(v)) == LLVMTypeKind::LLVMVoidTypeKind) return;
+        if (cc == ir::CC_SYSV && ir::RetInX87Pair(cx->m, ret)) {
+            LLVMValueRef addr = self->slot(32, 16);
+            for (u32 i = 0; i < 2; i++) {
+                LLVMValueRef part = LLVMBuildExtractValue(self->b(), v, i, "");
+                self->store(self->gep_const(addr, 16 * i), part);
+            }
+            self->set(d, addr);
+            return;
+        }
+        ir::TypeKind k = cx->m->types[ret].kind;
+        if (k == ir::TypeKind::Struct || k == ir::TypeKind::Union) {
+            ir::AggClass a = ir::ClassifyRet(cx->m, ret, cc);
+            if (!a.memory) {
+                u64 align = ir::AlignOf(cx->m, ret);
+                LLVMValueRef addr = self->slot((u32)ir::SizeOf(cx->m, ret), (u32)(align > 0 ? align : 1));
+                if (a.n == 1) {
+                    self->store_chunk(v, addr, a.chunks[0]);
+                } else {
+                    for (u32 i = 0; i < a.n; i++)
+                        self->store_chunk(LLVMBuildExtractValue(self->b(), v, i, ""), addr, a.chunks[i]);
+                }
+                self->set(d, addr);
+                return;
+            }
+        }
+        self->set(d, v);
+    }
+
+    // Walk the System V `va_list`, as it is a C object that `vprintf` reads too.
+    LLVMValueRef va_next(Fx *self, ir::Val list_v, u32 ty)
+    {
+        Cx *cx = self->cx;
+        LLVMBuilderRef b = self->b();
+        LLVMValueRef lp = self->ptr_of(list_v);
+        LLVMTypeRef p = cx->ptr();
+        ir::TypeKind k = cx->m->types[ty].kind;
+        // i386: the `char *` at `list` walks the stack arguments, each in
+        // 4-byte slots; an aggregate is its address there.
+        if (cx->o->ptr_size == 4) {
+            LLVMValueRef at = self->load(p, lp);
+            u64 size = (ir::SizeOf(cx->m, ty) + 3) & ~(u64)3;
+            self->store(lp, self->gep_const(at, size));
+            if (k == ir::TypeKind::Struct || k == ir::TypeKind::Union || k == ir::TypeKind::Array) return at;
+            return self->load(cx->value_type(ty), at);
+        }
+        LLVMTypeRef i32t = LLVMInt32TypeInContext(cx->ctx);
+        LLVMTypeRef i64t = LLVMInt64TypeInContext(cx->ctx);
+        LLVMValueRef ovf_at = self->gep_const(lp, 8);
+        LLVMValueRef overflow = self->load(p, ovf_at);
+        if (k == ir::TypeKind::Float80) {
+            // Always in the overflow area, 16-aligned.
+            LLVMValueRef a = LLVMBuildPtrToInt(b, overflow, i64t, "");
+            LLVMValueRef up = LLVMBuildAdd(b, a, LLVMConstInt(i64t, 15, 0), "");
+            LLVMValueRef al = LLVMBuildAnd(b, up, LLVMConstInt(i64t, (u64)-16, 1), "");
+            LLVMValueRef addr = LLVMBuildIntToPtr(b, al, LLVMTypeOf(overflow), "");
+            self->store(ovf_at, self->gep_const(addr, 16));
+            return self->load(LLVMX86FP80TypeInContext(cx->ctx), addr);
+        }
+        LLVMTypeRef t = cx->value_type(ty);
+        bool fl = IsFloatT(t);
+        u64 field = fl ? 4 : 0;
+        u64 threshold = fl ? 176 : 48;
+        u64 step = fl ? 16 : 8;
+        LLVMValueRef off_at = self->gep_const(lp, field);
+        LLVMValueRef offset = self->load(i32t, off_at);
+        LLVMValueRef save_at = self->gep_const(lp, 16);
+        LLVMValueRef reg_save = self->load(p, save_at);
+        LLVMValueRef in_reg = LLVMBuildICmp(b, LLVMIntPredicate::LLVMIntULT, offset, LLVMConstInt(i32t, threshold, 0), "");
+        LLVMValueRef wide = LLVMBuildZExt(b, offset, i64t, "");
+        LLVMValueRef reg_addr = self->gep(reg_save, wide);
+        LLVMValueRef new_off = LLVMBuildAdd(b, offset, LLVMConstInt(i32t, step, 0), "");
+        LLVMValueRef new_ovf = self->gep_const(overflow, 8);
+        LLVMValueRef addr = LLVMBuildSelect(b, in_reg, reg_addr, overflow, "");
+        LLVMValueRef stored_off = LLVMBuildSelect(b, in_reg, new_off, offset, "");
+        self->store(off_at, stored_off);
+        LLVMValueRef stored_ovf = LLVMBuildSelect(b, in_reg, overflow, new_ovf, "");
+        self->store(ovf_at, stored_ovf);
+        return self->load(t, addr);
+    }
+
+    // ── Terminators ─────────────────────────────────────────────────────────
+
+    void terminator(Fx *self, ir::Terminator t)
+    {
+        Cx *cx = self->cx;
+        LLVMBuilderRef b = self->b();
+        ir::TermKind k = t.kind;
+        if (k == ir::TermKind::Ret) {
+            ir::Type sig = cx->m->types[self->f.sig];
+            u32 ret = sig.elem;
+            u8 cc = sig.cc;
+            LLVMTypeRef rt = cx->return_type(ret, cc);
+            if (rt == NULL) {
+                LLVMBuildRetVoid(b);
+                return;
+            }
+            if (t.v.kind == ir::ValKind::None) {
+                LLVMBuildRet(b, self->zero(rt));
+                return;
+            }
+            ir::TypeKind rk = cx->m->types[ret].kind;
+            if (cc == ir::CC_SYSV && ir::RetInX87Pair(cx->m, ret)) {
+                LLVMValueRef base = self->ptr_of(t.v);
+                LLVMTypeRef x87 = LLVMX86FP80TypeInContext(cx->ctx);
+                LLVMValueRef parts[2] = { self->load(x87, base), NULL };
+                parts[1] = self->load(x87, self->gep_const(base, 16));
+                LLVMBuildAggregateRet(b, parts, 2);
+            } else if (rk == ir::TypeKind::Float80) {
+                LLVMBuildRet(b, self->typed(t.v, LLVMX86FP80TypeInContext(cx->ctx)));
+            } else if (rk == ir::TypeKind::Struct || rk == ir::TypeKind::Union) {
+                ir::AggClass a = ir::ClassifyRet(cx->m, ret, cc);
+                if (a.memory) {
+                    self->fail("aggregate return");
+                    return;
+                }
+                LLVMValueRef base = self->ptr_of(t.v);
+                LLVMValueRef parts[2] = { NULL, NULL };
+                for (u32 i = 0; i < a.n; i++) parts[i] = self->load_chunk(base, a.chunks[i]);
+                if (a.n == 1) LLVMBuildRet(b, parts[0]);
+                else LLVMBuildAggregateRet(b, parts, a.n);
+            } else {
+                LLVMBuildRet(b, self->typed(t.v, rt));
+            }
+            return;
+        }
+        if (k == ir::TermKind::Jump) {
+            LLVMBuildBr(b, self->blocks[t.a]);
+            return;
+        }
+        if (k == ir::TermKind::CondJump) {
+            LLVMValueRef c = self->truth(self->val(t.v, LLVMInt8TypeInContext(cx->ctx)));
+            LLVMBuildCondBr(b, c, self->blocks[t.a], self->blocks[t.b]);
+            return;
+        }
+        if (k == ir::TermKind::Switch) {
+            // A constant has the width it needs.
+            u32 st = ir::StoreType(cx->m, &self->vt, t.v);
+            LLVMTypeRef hint = st != 0 ? cx->value_type(st - 1) : LLVMInt32TypeInContext(cx->ctx);
+            LLVMValueRef v = self->as_int(self->val(t.v, hint));
+            LLVMTypeRef vt = LLVMTypeOf(v);
+            // The first of equal labels wins, as in the chain of tests a label
+            // is, truncated to the value's width.
+            list<i64> seen;
+            list<LLVMValueRef> cases;
+            list<u32> targets;
+            for (u32 i = 0; i < t.arms.count; i++) {
+                ir::Arm arm = self->f.arms[t.arms.first + i];
+                LLVMValueRef c = LLVMConstInt(vt, (u64)arm.value, 1);
+                i64 key = LLVMConstIntGetSExtValue(c);
+                bool dup = false;
+                for (usize j = 0; j < seen.size; j++) {
+                    if (seen[j] == key) dup = true;
+                }
+                if (dup) continue;
+                seen.add(key);
+                cases.add(c);
+                targets.add(arm.block);
+            }
+            LLVMValueRef sw = LLVMBuildSwitch(b, v, self->blocks[t.a], (u32)cases.size);
+            for (usize j = 0; j < cases.size; j++) LLVMAddCase(sw, cases[j], self->blocks[targets[j]]);
+            return;
+        }
+        LLVMValueRef f = self->intrinsic("llvm.trap", NULL, 0);
+        if (f != NULL) LLVMBuildCall2(b, LLVMGlobalGetValueType(f), f, NULL, 0, "");
+        LLVMBuildUnreachable(b);
+    }
+};
+
+// Floating point and vectors need SSE here: as with GCC, it is an error
+// without.
+static bool UsesFloat(Fx *fx)
+{
+    ir::Module *m = fx->cx->m;
+    for (usize i = 0; i < fx->vt.locals.size; i++) {
+        if (fx->vt.locals[i] != 0 && IsFloatOrVector(fx->cx, fx->vt.locals[i] - 1)) return true;
+    }
+    for (usize i = 0; i < fx->vt.params.size; i++) {
+        if (IsFloatOrVector(fx->cx, fx->vt.params[i])) return true;
+    }
+    return IsFloatOrVector(fx->cx, m->types[fx->f.sig].elem);
+}
+
+static bool IsFloatOrVector(Cx *cx, u32 ty)
+{
+    ir::TypeKind k = cx->m->types[ty].kind;
+    if (k == ir::TypeKind::Float32 || k == ir::TypeKind::Float64 || k == ir::TypeKind::Float80) return true;
+    return cx->vector_type(ty) != NULL;
+}
+
+// Function `fi`'s body into its declaration.
+private void EmitFunction(Cx *cx, u32 fi)
+{
+    ir::Function f = cx->m->functions[fi];
+    if (f.blocks.size == 0) return;
+    Fx fx;
+    fx.cx = cx;
+    fx.fi = fi;
+    fx.f = f;
+    fx.lf = cx->funcs[fi];
+    // A block of its own for the stack objects and parameters: the IR may
+    // branch to its first block, which LLVM's entry block cannot be.
+    fx.entry = LLVMAppendBasicBlockInContext(cx->ctx, fx.lf, "entry");
+    for (usize i = 0; i < f.blocks.size; i++) {
+        u32 id = f.blocks[i].id;
+        while (fx.blocks.size <= id) fx.blocks.add(NULL);
+        fx.blocks[id] = LLVMAppendBasicBlockInContext(cx->ctx, fx.lf, "");
+    }
+    fx.vt = ir::ValueTypesOf(cx->m, fi);
+    if (!cx->o->sse && UsesFloat(&fx)) {
+        cx->error = std::Fmt("function '{}' uses floating-point or vector values, but SSE is disabled (-mno-sse)", f.name);
+        return;
+    }
+    LLVMPositionBuilderAtEnd(cx->builder, fx.entry);
+    for (usize bi = 0; bi < f.blocks.size; bi++) {
+        ir::Block blk = f.blocks[bi];
+        for (usize i = 0; i < blk.instrs.size; i++) {
+            ir::Instr in = blk.instrs[i];
+            if (in.op != ir::Op::Alloca) continue;
+            // At least a word: the IR stores a whole pointer in a slot of
+            // function type, whose size is 1.
+            u64 size = ir::SizeOf(cx->m, in.ty);
+            if (size < 8) size = 8;
+            u64 al = ir::AlignOf(cx->m, in.ty);
+            if (al < 1) al = 1;
+            if ((in.flags & ir::HAS_IMM) != 0 && in.imm > al) al = in.imm;
+            LLVMValueRef p = fx.slot((u32)size, Pow2((u32)al));
+            fx.set(in.dest, p);
+            ir::TypeKind k = cx->m->types[in.ty].kind;
+            if (k != ir::TypeKind::Array && k != ir::TypeKind::Struct && k != ir::TypeKind::Union && k != ir::TypeKind::Float80) {
+                while (fx.slots.size <= in.dest) fx.slots.add(NULL);
+                fx.slots[in.dest] = cx->value_type(in.ty);
+            }
+        }
+    }
+    fx.bind_params();
+    for (usize bi = 0; bi < f.blocks.size; bi++) {
+        ir::Block blk = f.blocks[bi];
+        LLVMPositionBuilderAtEnd(cx->builder, fx.blocks[blk.id]);
+        for (usize i = 0; i < blk.instrs.size; i++) {
+            fx.instr(blk.instrs[i]);
+            if (cx->error != "") return;
+        }
+        fx.terminator(blk.term);
+        if (cx->error != "") return;
+    }
+    LLVMPositionBuilderAtEnd(cx->builder, fx.entry);
+    LLVMBuildBr(cx->builder, fx.blocks[f.blocks[0].id]);
+}

@@ -256,6 +256,15 @@ covers before the next.
 4. **func.sic and types.sic:** instructions, terminators, calls and ABI
    signatures, va_arg, atomics, inline asm, `long double`. The compile tests
    match at `-O0` and `-O2`.
+   **Done (2026-12-09):** `sic/llvm/func.sic`. `diff-llvm.sh` (whole
+   modules, and `OBJ=1`: the objects too) finds every file the same but the
+   ones with SIMD (step 6): 912 of 923 at `-O0` and `-O1`, 903 at `-O2`, and
+   likewise non-PIC, at `-Os` without function sections, and with the
+   kernel's code model and mitigations. With `SIC_PARTS=+llvm` the compile
+   tests pass at `-O0` and `-O2` but the SIMD ones, as do the ABI tests
+   against GCC and the module tests but the two of `-g` (step 5).
+   - **Found on the way:** `-g0` didn't turn debug information off in
+     siccomp (fixed for 0.3.4).
 5. **debug.sic:** `-g` matches.
 6. **simd.sic:** tests/intrin and the SIMD compile tests match.
 7. **Everything:** `-m32`, the module tests, SQLite, objects, check.sh with

@@ -335,6 +335,11 @@ when it blocks a part. Some will show up soon:
   of LLVM-C's) gets a copy: `TypeArray`/`ValueArray` in sic/llvm. Cheap for
   the small arrays there; a `.data`-like view, valid until the list next
   grows, would avoid it.
+- Misleading diagnostics, both met in sic/llvm: a local variable named like
+  a type (`LLVMTypeRef f80 = …`; `f80` is `long double`) is reported at its
+  method's header as "expected `;` after the member declaration"; and a
+  struct closed with `}` alone, followed by `private T f(…)`, takes `private`
+  for a variable of the struct type ("expected `;` after the declaration").
 - `--emit-crate` can't build a struct or set its `string` fields from Rust:
   `llvm::Options` holds scalars only (built zeroed), and `Compile` takes the
   strings as parameters.

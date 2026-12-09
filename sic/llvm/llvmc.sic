@@ -436,6 +436,9 @@ extern void LLVMInitializeX86AsmPrinter();
 extern void LLVMInitializeX86AsmParser();
 extern void LLVMInitializeX86Disassembler();
 
+// Core.h (declared through a macro there).
+extern LLVMValueRef LLVMIsAConstantInt(LLVMValueRef Val);
+
 // Analysis.h
 extern LLVMBool LLVMVerifyModule(LLVMModuleRef M, LLVMVerifierFailureAction Action, char **OutMessage);
 
