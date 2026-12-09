@@ -272,9 +272,20 @@ covers before the next.
    keyed as sic-llvm's, by sic-ir's text of a type (`TypeText`), so types
    sharing a text share an entry there too.
 6. **simd.sic:** tests/intrin and the SIMD compile tests match.
+   **Done (2026-12-09):** `sic/llvm/simd.sic`. `diff-llvm.sh` finds all
+   923 files the same as sic-llvm's, modules and objects, at `-O0`, `-O2`,
+   `-O2 -g -march=haswell` and `-O1 -mavx2`; the SSE intrinsics against
+   GCC give a binary identical to sic-llvm's (its two old `-O2` differences
+   from GCC, `_mm_div_ss`/`_mm_div_ps`, included).
 7. **Everything:** `-m32`, the module tests, SQLite, objects, check.sh with
    `+llvm`. Then your QEMU and kernel builds, and after those, `llvm`
    becomes franken's default (`CLpiOBd` until the others come).
+   **Status (2026-12-09):** with `SIC_PARTS=+llvm` the compile tests pass
+   at every `-O` (807/807), c-testsuite 220/220, the module tests 154/154,
+   the ABI tests against GCC. SQLite's module and object are sic-llvm's.
+   `sic/check.sh` compares whole modules and objects, and runs the compile
+   tests through it. Left: your QEMU and kernel builds with
+   `SIC_PARTS=+llvm`, then the default.
 
 The SIC part should be about 3,000 lines plus 1,000 in sic/ir. LLVM-C is
 wordier than inkwell, and SIC has no `?`.

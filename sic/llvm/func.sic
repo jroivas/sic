@@ -1,6 +1,6 @@
 // One function's IR as LLVM instructions: sic-llvm's func.rs, call for call.
-// SIMD (`Simd`, `VecMoveMask`) is simd.sic's (step 6 of sic/design/llvm.md);
-// the DWARF types and the compile unit are debug.sic's.
+// SIMD (`Simd`, `VecMoveMask`) is simd.sic's; the DWARF types and the compile
+// unit are debug.sic's.
 module llvm;
 
 import std;
@@ -48,7 +48,7 @@ static const u8 CAST_BOOLTOINT = 12;
 // A type's kind and width, as inkwell's matches see them.
 static LLVMTypeKind KindOf(LLVMTypeRef t) { return LLVMGetTypeKind(t); }
 
-static bool IsFloatT(LLVMTypeRef t)
+private bool IsFloatT(LLVMTypeRef t)
 {
     LLVMTypeKind k = LLVMGetTypeKind(t);
     return k == LLVMTypeKind::LLVMHalfTypeKind || k == LLVMTypeKind::LLVMBFloatTypeKind
@@ -57,11 +57,11 @@ static bool IsFloatT(LLVMTypeRef t)
         || k == LLVMTypeKind::LLVMPPC_FP128TypeKind;
 }
 
-static bool IsIntT(LLVMTypeRef t) { return LLVMGetTypeKind(t) == LLVMTypeKind::LLVMIntegerTypeKind; }
-static bool IsPtrT(LLVMTypeRef t) { return LLVMGetTypeKind(t) == LLVMTypeKind::LLVMPointerTypeKind; }
-static bool IsVecT(LLVMTypeRef t) { return LLVMGetTypeKind(t) == LLVMTypeKind::LLVMVectorTypeKind; }
+private bool IsIntT(LLVMTypeRef t) { return LLVMGetTypeKind(t) == LLVMTypeKind::LLVMIntegerTypeKind; }
+private bool IsPtrT(LLVMTypeRef t) { return LLVMGetTypeKind(t) == LLVMTypeKind::LLVMPointerTypeKind; }
+private bool IsVecT(LLVMTypeRef t) { return LLVMGetTypeKind(t) == LLVMTypeKind::LLVMVectorTypeKind; }
 
-static u32 SizeBits(LLVMTypeRef t)
+private u32 SizeBits(LLVMTypeRef t)
 {
     LLVMTypeKind k = LLVMGetTypeKind(t);
     if (k == LLVMTypeKind::LLVMIntegerTypeKind) return LLVMGetIntTypeWidth(t);
@@ -750,8 +750,17 @@ private struct Fx {
             self->set(in.dest, v);
             return;
         }
-        if (op == ir::Op::Simd || op == ir::Op::VecMoveMask) {
-            self->fail("SIMD is not in the SIC LLVM back end yet (sic/design/llvm.md, step 6)");
+        if (op == ir::Op::Simd) {
+            self->set(in.dest, Simd(self, in));           // simd.sic
+            return;
+        }
+        if (op == ir::Op::VecMoveMask) {
+            LLVMTypeRef vt = cx->vector_type(in.ty);
+            if (vt == NULL) {
+                self->fail("VecMoveMask of a non-vector");
+                return;
+            }
+            self->set(in.dest, MoveMask(self, self->typed(in.a, vt)));
             return;
         }
         if (op == ir::Op::VaStart) {
