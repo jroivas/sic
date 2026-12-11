@@ -25,7 +25,7 @@ static const u32 LOOP_PASSES = 127;   // all but SLOTS
 static const string NAMES = "inline vec-split devirtual ir-fold algebraic dce tree-rec slots";
 
 // The passes written so far: the others run in Rust.
-static const u32 BUILT = IR_FOLD | ALGEBRAIC | DCE;
+static const u32 BUILT = INLINE | IR_FOLD | ALGEBRAIC | DCE;
 
 u32 Built() { return BUILT; }
 
@@ -41,18 +41,35 @@ struct Config {
 };
 
 // What Run wrote: `size` bytes at `data` and whether a pass changed the
-// module, or an error (and no bytes).
+// module, or an error (and no bytes). `self_done` is the inliner's state
+// for the next round, as Run takes it.
 struct Output {
     usize size;
     u8 *data;
     bool changed;
+    string self_done;
     string error;
 };
+
+// The parts of `s` between the bytes `sep` ("": none).
+static list<string> Parts(string s, u8 sep)
+{
+    list<string> out;
+    if (s == "") return out;
+    usize start = 0;
+    for (usize i = 0; i <= s.size; i++) {
+        if (i == s.size || s.data[i] == sep) {
+            out.add(s[start:i].dup);
+            start = i + 1;
+        }
+    }
+    return out;
+}
 
 // Pass `bit`'s name, as sic-opt's IrPass::name.
 static string Name(u32 bit)
 {
-    list<string> names = NAMES.split(" ");
+    list<string> names = Parts(NAMES, ' ');
     u32 i = 0;
     while (bit > 1) {
         bit >>= 1;
@@ -62,8 +79,9 @@ static string Name(u32 bit)
 }
 
 // Runs pass `bit` once.
-static bool RunPass(ir::Module *m, u32 bit, Config *c)
+static bool RunPass(ir::Module *m, u32 bit, Config *c, InlineState *st)
 {
+    if (bit == INLINE) return Inline(m, st);
     if (bit == IR_FOLD) return IrFold(m);
     if (bit == ALGEBRAIC) return Algebraic(m);
     if (bit == DCE) return Dce(m);
@@ -78,7 +96,7 @@ static bool RunSlots(ir::Module *m, Config *c)
 
 // sic-opt's IrPassManager::run over the passes in `mask`: the whole pipeline
 // again until a round changes nothing, at most max_iters rounds.
-static bool Fixpoint(ir::Module *m, u32 mask, Config *c)
+static bool Fixpoint(ir::Module *m, u32 mask, Config *c, InlineState *st)
 {
     if (mask == 0) return false;
     if (c->debug) {
@@ -91,7 +109,7 @@ static bool Fixpoint(ir::Module *m, u32 mask, Config *c)
     for (u32 iter = 0; iter < c->max_iters; iter++) {
         bool changed = false;
         for (u32 bit = 1; bit < SLOTS; bit <<= 1)
-            if ((mask & bit) != 0 && RunPass(m, bit, c)) changed = true;
+            if ((mask & bit) != 0 && RunPass(m, bit, c, st)) changed = true;
         if (!changed) return ever;
         ever = true;
         if (iter + 1 == c->max_iters && c->debug)
@@ -105,12 +123,17 @@ static bool Fixpoint(ir::Module *m, u32 mask, Config *c)
 //    Config.enabled names to a fixpoint, then SLOTS if dce is on. franken
 //    asks for this only when every enabled pass is built.
 //  - Else one round of the passes in `mask`, in pipeline order (SLOTS
-//    last), for franken's pipeline of Rust and SIC passes. `round` is the
-//    round's number in that pipeline's fixpoint (0 first): a pass that keeps
-//    state across rounds starts it at 0.
-Output Run(string sir, u32 mask, u32 round, bool fixpoint, Config *c)
+//    last), for franken's pipeline of Rust and SIC passes. `self_done` is
+//    the inliner's state from the round before (Output.self_done; "" at
+//    first): the functions spliced into themselves, a line each.
+Output Run(string sir, u32 mask, string self_done, bool fixpoint, Config *c)
 {
     Output r;
+    // The inliner's state lasts a whole fixpoint, as sic-opt's Inline does.
+    InlineState st;
+    st.threshold = c->inline_threshold;
+    st.aggressive = c->inline_aggressive;
+    st.self_done = Parts(self_done, '\n');
     ir::Module m;
     string err = ir::ReadSir((u8 *)sir.data, sir.size, &m);
     if (err != "") {
@@ -118,11 +141,11 @@ Output Run(string sir, u32 mask, u32 round, bool fixpoint, Config *c)
         return r;
     }
     if (fixpoint) {
-        r.changed = Fixpoint(&m, c->enabled & LOOP_PASSES, c);
+        r.changed = Fixpoint(&m, c->enabled & LOOP_PASSES, c, &st);
         if ((c->enabled & DCE) != 0 && RunSlots(&m, c)) r.changed = true;
     } else {
         for (u32 bit = 1; bit < SLOTS; bit <<= 1)
-            if ((mask & bit) != 0 && RunPass(&m, bit, c)) r.changed = true;
+            if ((mask & bit) != 0 && RunPass(&m, bit, c, &st)) r.changed = true;
         if ((mask & SLOTS) != 0 && RunSlots(&m, c)) r.changed = true;
     }
     std::buffer::Buffer out;
@@ -132,6 +155,8 @@ Output Run(string sir, u32 mask, u32 round, bool fixpoint, Config *c)
     }
     r.size = out.size;
     r.data = out.take();
+    for (usize i = 0; i < st.self_done.size; i++)
+        r.self_done = i == 0 ? st.self_done[i] : r.self_done + "\n" + st.self_done[i];
     return r;
 }
 

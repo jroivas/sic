@@ -344,6 +344,11 @@ when it blocks a part. Some will show up soon:
   method's header as "expected `;` after the member declaration"; and a
   struct closed with `}` alone, followed by `private T f(…)`, takes `private`
   for a variable of the struct type ("expected `;` after the declaration").
+- `list<string> l = s.split(" ");` compiles, but `split` gives a
+  `tuple(before, after)` at the first separator: `l.size` is then wrong (3
+  for "a b") and reading `l[0]` crashes. Assigning a tuple to a list should
+  be a compile error. There is no split into all parts either (sic/opt has
+  its own `Parts`).
 - `--emit-crate` writes helpers that name Rust's `Result`, so a SIC struct
   called `Result` breaks the crate (`opt::Run` returns an `Output`). The
   helpers should say `std::result::Result`.

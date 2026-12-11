@@ -73,6 +73,12 @@ echo "A: $A"
 echo "B: $B"
 echo "CFLAGS: $CFLAGS${OBJ:+ (OBJ: objects too)}"
 echo "files: $total, differing: $diffs"
+# A run that was stopped (out of memory, say) is no pass.
+expected=$(wc -l < "$W/corpus")
+if [ "$total" -ne "$expected" ]; then
+    echo "incomplete: $total of $expected files compared"
+    exit 2
+fi
 if [ "$diffs" -gt 0 ]; then
     sort -k2 -n "$W/results" | grep '^DIFF' | head -n 20
     first=$(sort -k2 -n "$W/results" | grep -m1 '^DIFF' | awk '{print $2}')

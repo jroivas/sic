@@ -64,12 +64,13 @@ PassConfig ─ flattened ─► Config ─┼─► opt::Run(sir, mask, c) ─�
   - It also holds `sic`, `debug`, `max_iters`, `inline_threshold` and
     `inline_aggressive`.
 - **Entry points:**
-  - `Output Run(string sir, u32 mask, u32 round, bool fixpoint, Config *c)`:
+  - `Output Run(string sir, u32 mask, string self_done, bool fixpoint, Config *c)`:
     - With `fixpoint`, it runs the whole IR stage in SIC: the loop, then
       `prune_dead_blocks` and `slots` when `dce` is on.
     - Without it, it makes one round of the passes in `mask`, for franken's
-      mixed pipeline. `round` is that round's number, so a pass that keeps
-      state across rounds (the inliner's) can start it afresh at 0.
+      mixed pipeline. The inliner keeps state across rounds (the functions
+      already spliced into themselves): `Output.self_done` gives it back,
+      and franken passes it to the next round as `self_done`.
   - `Output SpecializeAsm(string sir)`: `asm_imm::specialize_asm`, which can
     fail ("impossible constraint").
 - **franken** (`sic/franken/src/opt.rs`): it has its own copy of
@@ -182,6 +183,20 @@ Each step gets its own commit, with the diff clean on what it covers.
      -march=haswell`). Run diff-opt.sh with few jobs, and `-O3` without
      SQLite (`SQLITE_DIR=/nonexistent`).
 3. **`inline`.** With it, `-O0` and `-O1` are all SIC.
+   **Done (2026-12-11):** `inline.sic`, values and blocks numbered in
+   inline.rs's order, so the module is the same: `diff-opt.sh` finds all
+   923 files the same at `-O0`, `-O2`, `-Os`, `-O2 -march=haswell`, and
+   `-O3` without SQLite. At `-O0` the enabled passes (`inline`,
+   `ir-fold`) are all SIC, so the whole stage is one `Run`. SQLite at
+   `-O2` takes 14.7 s against 7.3 s in Rust, mostly the round trips of the
+   mixed loop, and its IR is the same.
+   - **State across rounds:** `Run` takes and returns the functions spliced
+     into themselves (`self_done`), as sic-opt's `Inline` keeps them; there
+     are no container globals in SIC code.
+   - **SIC gap:** `s.split(sep)` gives a `tuple(before, after)`, yet
+     `list<string> l = s.split(" ")` compiles and crashes on use (PLAN.md).
+   - **diff-opt.sh** now fails when fewer files were compared than the
+     corpus has (a run stopped for memory).
 4. **`slots` and `prune_dead_blocks`.**
 5. **`specialize_asm`:** `opt.asm`.
 6. **`vec-split`, `devirtual`, `tree-rec`.**

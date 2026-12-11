@@ -1,0 +1,638 @@
+// Function inlining: sic-opt's ir/inline.rs. A call of a small function
+// defined here is replaced by a copy of its body; `always_inline` functions
+// are copied whatever their size, at every -O (an "i" asm operand from a
+// parameter is a constant only once inlined).
+//
+// A callee qualifies when it is defined here, not variadic, returns a scalar,
+// nothing or an aggregate through memory, uses no frame-sensitive intrinsic
+// (return or frame address, va_*), allocates no dynamic stack, and doesn't
+// call itself. Caps per caller bound the growth; past them only always_inline
+// callees go on, unless they call each other in a cycle.
+//
+// The order values and blocks get their ids in is inline.rs's, so the module
+// comes out the same.
+module opt;
+
+import std;
+import ir;
+
+// A small self-recursive function is spliced into its own call sites, as
+// GCC does to fib: at most this many copies, in this many breadth-first
+// rounds, for a function of at most MAX_COST while it stays under MAX_GROWN.
+static const u32 SELF_INLINE_COPIES = 14;
+static const u32 SELF_INLINE_ROUNDS = 3;
+static const u32 SELF_INLINE_MAX_COST = 40;
+static const u32 SELF_INLINE_MAX_GROWN = 800;
+
+static const u32 MAX_INLINES_PER_FN = 1000;
+static const u32 MAX_CALLER_INSTRS = 20000;
+
+static const u32 NONE_U32 = 0xFFFFFFFF;
+
+// The inliner's settings, and the self-recursive functions already spliced
+// into themselves: the pipeline runs to a fixpoint, and each round would
+// unroll the recursion a level deeper.
+private struct InlineState {
+    u32 threshold;
+    bool aggressive;
+    list<string> self_done;
+};
+
+// What a function is as a callee.
+private struct FnInfo {
+    bool eligible;
+    u32 size;              // InlineCost: what the threshold judges
+    u32 ret_val_count;     // returns with a value
+    bool self_recursive;   // calls itself, and is otherwise eligible
+    bool always;           // always_inline
+};
+
+static u32 FuncSize(ir::Function *f)
+{
+    u32 n = 0;
+    for (usize b = 0; b < f->blocks.size; b++) n += (u32)f->blocks[b].instrs.size;
+    return n;
+}
+
+static bool IsAggregate(ir::Module *m, u32 ty)
+{
+    ir::TypeKind k = m->types[ty].kind;
+    return k == ir::TypeKind::Struct || k == ir::TypeKind::Union || k == ir::TypeKind::Array;
+}
+
+static bool IsSlot(ir::Function *f, list<bool> *slots, ir::Val v)
+{
+    if (v.kind != ir::ValKind::Local) return false;
+    u32 i = ir::ValIndex(f, v.id);
+    return i != ir::NO_INDEX && (*slots)[i];
+}
+
+// A function's size as the back end compiles it: allocas, debug markers and
+// the loads and stores of a local slot (which become registers) are free,
+// the rest costs 1.
+static u32 InlineCost(ir::Function *f)
+{
+    list<bool> slots;
+    u32 n = ir::ValCount(f);
+    for (u32 i = 0; i < n; i++) slots.add(false);
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            if (instrs[i].op != ir::Op::Alloca) continue;
+            u32 x = ir::ValIndex(f, instrs[i].dest);
+            if (x != ir::NO_INDEX) slots[x] = true;
+        }
+    }
+    u32 cost = 0;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            ir::Op o = in.op;
+            if (o == ir::Op::Alloca || o == ir::Op::SrcLine || o == ir::Op::DbgVar) continue;
+            if ((o == ir::Op::Load || o == ir::Op::LoadReadonly) && IsSlot(f, &slots, in.a)) continue;
+            if (o == ir::Op::Store && IsSlot(f, &slots, in.b)) continue;
+            cost++;
+        }
+    }
+    return cost;
+}
+
+static FnInfo Analyze(ir::Module *m, u32 fi)
+{
+    ir::Function f = m->functions[fi];
+    ir::Type sig = m->types[f.sig];
+    bool ret_ok = !IsAggregate(m, sig.elem) || ir::RetInMemory(m, sig.elem);
+    bool eligible = f.blocks.size > 0 && !sig.variadic && ret_ok && !f.noinline;
+    u32 rets = 0;
+    bool self_rec = false;
+    for (usize b = 0; eligible && b < f.blocks.size; b++) {
+        list<ir::Instr> instrs = f.blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Op o = instrs[i].op;
+            if (o == ir::Op::ReturnAddress || o == ir::Op::FrameAddress || o == ir::Op::VaStart
+                || o == ir::Op::VaArg || o == ir::Op::VaEnd || o == ir::Op::VlaAlloc
+                || o == ir::Op::VlaFree || o == ir::Op::DynAlloca) {
+                eligible = false;
+                break;
+            }
+            if (o == ir::Op::Call && instrs[i].a.kind == ir::ValKind::Func && instrs[i].a.id == fi)
+                self_rec = true;
+        }
+        if (eligible && f.blocks[b].term.kind == ir::TermKind::Ret && f.blocks[b].term.v.kind != ir::ValKind::None)
+            rets++;
+    }
+    FnInfo info;
+    info.self_recursive = eligible && self_rec;
+    info.eligible = eligible && !self_rec;
+    info.size = InlineCost(&f);
+    info.ret_val_count = rets;
+    info.always = f.always_inline;
+    return info;
+}
+
+// Which functions lie on a cycle of calls inlining could follow: the
+// strongly connected components (Tarjan's) of more than one eligible
+// function.
+static list<bool> OnCycle(ir::Module *m, list<FnInfo> *info)
+{
+    u32 n = (u32)m->functions.size;
+    list<u32> first;
+    list<u32> edges;
+    for (u32 i = 0; i < n; i++) {
+        first.add((u32)edges.size);
+        if (!(*info)[i].eligible) continue;
+        ir::Function f = m->functions[i];
+        for (usize b = 0; b < f.blocks.size; b++) {
+            list<ir::Instr> instrs = f.blocks[b].instrs;
+            for (usize j = 0; j < instrs.size; j++) {
+                ir::Instr in = instrs[j];
+                if (in.op == ir::Op::Call && in.a.kind == ir::ValKind::Func && (*info)[in.a.id].eligible)
+                    edges.add(in.a.id);
+            }
+        }
+    }
+    first.add((u32)edges.size);
+    list<bool> cycle;
+    list<u32> index;
+    list<u32> low;
+    list<bool> on_stack;
+    for (u32 i = 0; i < n; i++) {
+        cycle.add(false);
+        index.add(NONE_U32);
+        low.add(0);
+        on_stack.add(false);
+    }
+    list<u32> stack;
+    list<u32> work_v;      // the depth-first walk: a node and its next edge
+    list<u32> work_e;
+    u32 next = 0;
+    for (u32 root = 0; root < n; root++) {
+        if (index[root] != NONE_U32) continue;
+        work_v.add(root);
+        work_e.add(0);
+        while (work_v.size > 0) {
+            usize top = work_v.size - 1;
+            u32 v = work_v[top];
+            u32 e = work_e[top];
+            if (e == 0) {
+                index[v] = next;
+                low[v] = next;
+                next++;
+                stack.add(v);
+                on_stack[v] = true;
+            }
+            if (first[v] + e < first[v + 1]) {
+                u32 w = edges[first[v] + e];
+                work_e[top] = e + 1;
+                if (index[w] == NONE_U32) {
+                    work_v.add(w);
+                    work_e.add(0);
+                } else if (on_stack[w] && index[w] < low[v]) {
+                    low[v] = index[w];
+                }
+                continue;
+            }
+            work_v.pop();
+            work_e.pop();
+            if (work_v.size > 0) {
+                u32 p = work_v[work_v.size - 1];
+                if (low[v] < low[p]) low[p] = low[v];
+            }
+            if (low[v] == index[v]) {
+                usize at = stack.size - 1;
+                while (stack[at] != v) at--;
+                bool many = stack.size - at > 1;
+                while (stack.size > at) {
+                    u32 x = stack.pop();
+                    on_stack[x] = false;
+                    cycle[x] = many;
+                }
+            }
+        }
+    }
+    return cycle;
+}
+
+// Function `fi`'s `target("…")`, or "" (has: false) when it has none.
+static string Target(ir::Module *m, u32 fi, bool *has)
+{
+    string name = m->functions[fi].name;
+    for (usize i = 0; i < m->fn_targets.size; i++) {
+        if (m->fn_targets[i].a == name) {
+            *has = true;
+            return m->fn_targets[i].b;
+        }
+    }
+    *has = false;
+    return "";
+}
+
+static bool IsConstKind(ir::ValKind k)
+{
+    return !(k == ir::ValKind::None || k == ir::ValKind::Local || k == ir::ValKind::Global
+             || k == ir::ValKind::Func || k == ir::ValKind::Extern);
+}
+
+// A callee's values in the caller: by the callee's ir::ValIndex, the value
+// that stands for it (an argument for a parameter, a new local for a value
+// the callee defines).
+private struct ValMap {
+    list<ir::Val> to;
+    list<bool> has;
+};
+
+static ir::Val Remap(ir::Function *ce, ValMap *vm, ir::Val v)
+{
+    if (v.kind != ir::ValKind::Local) return v;
+    u32 i = ir::ValIndex(ce, v.id);
+    if (i == ir::NO_INDEX || !vm->has[i]) return v;
+    return vm->to[i];
+}
+
+// The new id of a value the callee defines.
+static u32 MapDest(ir::Function *ce, ValMap *vm, u32 id)
+{
+    u32 i = ir::ValIndex(ce, id);
+    if (i == ir::NO_INDEX || !vm->has[i] || vm->to[i].kind != ir::ValKind::Local) return id;
+    return vm->to[i].id;
+}
+
+// A new local of `f` for callee value `id`, unless it has one.
+static void MapNew(ir::Function *f, ir::Function *ce, ValMap *vm, u32 id)
+{
+    u32 i = ir::ValIndex(ce, id);
+    if (i == ir::NO_INDEX || vm->has[i]) return;
+    ir::Val v;
+    v.kind = ir::ValKind::Local;
+    v.id = f->next_val;
+    f->next_val++;
+    vm->to[i] = v;
+    vm->has[i] = true;
+}
+
+// Callee instruction `in` for the caller `f`: its operands and dest mapped,
+// its argument range, inline asm and asm operands copied into f's lists.
+static ir::Instr RemapInstr(ir::Function *f, ir::Function *ce, ValMap *vm, ir::Instr in)
+{
+    ir::Instr n = in;
+    n.a = Remap(ce, vm, in.a);
+    n.b = Remap(ce, vm, in.b);
+    n.c = Remap(ce, vm, in.c);
+    if (in.args.count > 0) {
+        n.args.first = (u32)f->operands.size;
+        for (u32 j = 0; j < in.args.count; j++)
+            f->operands.add(Remap(ce, vm, ce->operands[in.args.first + j]));
+    }
+    if (in.op == ir::Op::InlineAsm) {
+        ir::Asm a = ce->asms[(u32)in.imm];
+        ir::Asm na = a;
+        na.outputs.first = (u32)f->asm_operands.size;
+        for (u32 j = 0; j < a.outputs.count; j++) {
+            ir::AsmOperand o = ce->asm_operands[a.outputs.first + j];
+            o.v = Remap(ce, vm, o.v);
+            f->asm_operands.add(o);
+        }
+        na.args.first = (u32)f->asm_operands.size;
+        for (u32 j = 0; j < a.args.count; j++) {
+            ir::AsmOperand o = ce->asm_operands[a.args.first + j];
+            o.v = Remap(ce, vm, o.v);
+            f->asm_operands.add(o);
+        }
+        n.imm = (u64)f->asms.size;
+        f->asms.add(na);
+    }
+    if (ir::HasDest(in)) n.dest = MapDest(ce, vm, in.dest);
+    if (in.op == ir::Op::VlaFree || in.op == ir::Op::DbgVar) n.imm = (u64)MapDest(ce, vm, (u32)in.imm);
+    return n;
+}
+
+// Every use of local `from` in `f`, a Store's value too, becomes `to` (not
+// a constant, so no store changes width).
+static void Substitute(ir::Function *f, u32 from, ir::Val to)
+{
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.a.kind == ir::ValKind::Local && in.a.id == from) instrs[i].a = to;
+            if (in.b.kind == ir::ValKind::Local && in.b.id == from) instrs[i].b = to;
+            if (in.c.kind == ir::ValKind::Local && in.c.id == from) instrs[i].c = to;
+            for (u32 j = 0; j < in.args.count; j++) {
+                ir::Val v = f->operands[in.args.first + j];
+                if (v.kind == ir::ValKind::Local && v.id == from) f->operands[in.args.first + j] = to;
+            }
+            if (in.op == ir::Op::InlineAsm) {
+                ir::Asm a = f->asms[(u32)in.imm];
+                for (u32 j = 0; j < a.outputs.count; j++) {
+                    ir::Val v = f->asm_operands[a.outputs.first + j].v;
+                    if (v.kind == ir::ValKind::Local && v.id == from) f->asm_operands[a.outputs.first + j].v = to;
+                }
+                for (u32 j = 0; j < a.args.count; j++) {
+                    ir::Val v = f->asm_operands[a.args.first + j].v;
+                    if (v.kind == ir::ValKind::Local && v.id == from) f->asm_operands[a.args.first + j].v = to;
+                }
+            }
+        }
+        ir::Val v = ir::TermOperand(f->blocks[b].term);
+        if (v.kind == ir::ValKind::Local && v.id == from) f->blocks[b].term.v = to;
+    }
+}
+
+static ir::Terminator Jump(u32 block)
+{
+    ir::Terminator t;
+    t.kind = ir::TermKind::Jump;
+    t.a = block;
+    return t;
+}
+
+// Splices `ce` (a callee body) in at the call f->blocks[bi].instrs[ii]: the
+// block is split there, the callee's blocks (new ids, values remapped) and a
+// continuation with the rest of the block go right after it, keeping the
+// blocks mostly in topological order (the back end's SSA reconstruction
+// relies on it).
+static void Splice(ir::Module *m, ir::Function *f, usize bi, usize ii, ir::Function *ce)
+{
+    list<ir::Instr> instrs = f->blocks[bi].instrs;
+    ir::Instr call = instrs[ii];
+    bool has_dest = (call.flags & ir::HAS_DEST) != 0;
+    u32 ret_ty = call.ty;
+
+    // 1. The value map: a parameter is its argument, a value the callee
+    // defines (a dest, a debug slot) gets a new local, in the callee's order.
+    ValMap vm;
+    u32 cn = ir::ValCount(ce);
+    ir::Val none;
+    for (u32 i = 0; i < cn; i++) {
+        vm.to.add(none);
+        vm.has.add(false);
+    }
+    for (u32 j = 0; j < call.args.count; j++) {
+        u32 x = ir::ValIndex(ce, ir::PARAM_VAL_BASE + j);
+        if (x == ir::NO_INDEX) continue;
+        vm.to[x] = f->operands[call.args.first + j];
+        vm.has[x] = true;
+    }
+    for (usize b = 0; b < ce->blocks.size; b++) {
+        list<ir::Instr> cins = ce->blocks[b].instrs;
+        for (usize i = 0; i < cins.size; i++) {
+            ir::Instr in = cins[i];
+            if (ir::HasDest(in)) MapNew(f, ce, &vm, in.dest);
+            if (in.op == ir::Op::DbgVar) MapNew(f, ce, &vm, (u32)in.imm);
+        }
+    }
+    for (usize i = 0; i < ce->volatile_slots.size; i++) {
+        u32 x = ir::ValIndex(ce, ce->volatile_slots[i]);
+        if (x != ir::NO_INDEX && vm.has[x] && vm.to[x].kind == ir::ValKind::Local)
+            f->volatile_slots.add(vm.to[x].id);
+    }
+
+    // 2. New block ids, and the continuation's.
+    dict<u32, u32> bmap;
+    for (usize b = 0; b < ce->blocks.size; b++) {
+        bmap[ce->blocks[b].id] = f->next_block;
+        f->next_block++;
+    }
+    u32 cont_id = f->next_block;
+    f->next_block++;
+    u32 entry = bmap[ce->blocks[0].id];
+
+    // 3. How the result comes back: one returned value that isn't a constant
+    // replaces the call's value; else (several returns, a constant) a slot.
+    u32 nrets = 0;
+    ir::Val ret_val;
+    for (usize b = 0; b < ce->blocks.size; b++) {
+        ir::Terminator t = ce->blocks[b].term;
+        if (t.kind == ir::TermKind::Ret && t.v.kind != ir::ValKind::None) {
+            if (nrets == 0) ret_val = Remap(ce, &vm, t.v);
+            nrets++;
+        }
+    }
+    bool ssa = has_dest && nrets == 1 && !IsConstKind(ret_val.kind);
+    bool slot = has_dest && !ssa;
+    u32 s = 0;
+    if (slot) {
+        s = f->next_val;
+        f->next_val++;
+    }
+    ir::Val slot_ptr;
+    slot_ptr.kind = ir::ValKind::Local;
+    slot_ptr.id = s;
+
+    // 4. Split the block at the call.
+    list<ir::Instr> head;
+    list<ir::Instr> tail;
+    for (usize i = 0; i < ii; i++) head.add(instrs[i]);
+    for (usize i = ii + 1; i < instrs.size; i++) tail.add(instrs[i]);
+    ir::Terminator orig = f->blocks[bi].term;
+    if (slot) {
+        ir::Instr a;
+        a.op = ir::Op::Alloca;
+        a.dest = s;
+        a.ty = ret_ty;
+        head.add(a);
+    }
+    f->blocks[bi].instrs = head;
+    f->blocks[bi].term = Jump(entry);
+
+    // 5. The callee's blocks, a return now a jump to the continuation.
+    list<ir::Block> added;
+    for (usize b = 0; b < ce->blocks.size; b++) {
+        ir::Block cb = ce->blocks[b];
+        ir::Block nb;
+        nb.id = bmap[cb.id];
+        for (usize i = 0; i < cb.instrs.size; i++) nb.instrs.add(RemapInstr(f, ce, &vm, cb.instrs[i]));
+        ir::Terminator t = cb.term;
+        if (t.kind == ir::TermKind::Ret) {
+            if (slot && t.v.kind != ir::ValKind::None) {
+                ir::Instr st;
+                st.op = ir::Op::Store;
+                st.a = Remap(ce, &vm, t.v);
+                st.b = slot_ptr;
+                nb.instrs.add(st);
+            }
+            nb.term = Jump(cont_id);
+        } else {
+            ir::Terminator nt = t;
+            nt.v = Remap(ce, &vm, t.v);
+            if (t.kind == ir::TermKind::Jump || t.kind == ir::TermKind::CondJump || t.kind == ir::TermKind::Switch)
+                nt.a = bmap[t.a];
+            if (t.kind == ir::TermKind::CondJump) nt.b = bmap[t.b];
+            if (t.kind == ir::TermKind::Switch) {
+                nt.arms.first = (u32)f->arms.size;
+                for (u32 j = 0; j < t.arms.count; j++) {
+                    ir::Arm arm = ce->arms[t.arms.first + j];
+                    arm.block = bmap[arm.block];
+                    f->arms.add(arm);
+                }
+            }
+            nb.term = nt;
+        }
+        added.add(nb);
+    }
+
+    // 6. The continuation: the result, then the rest of the split block.
+    ir::Block cont;
+    cont.id = cont_id;
+    if (slot) {
+        ir::Instr ld;
+        ld.op = ir::Op::Load;
+        ld.dest = call.dest;
+        ld.a = slot_ptr;
+        ld.ty = ret_ty;
+        cont.instrs.add(ld);
+    }
+    for (usize i = 0; i < tail.size; i++) cont.instrs.add(tail[i]);
+    cont.term = orig;
+    added.add(cont);
+
+    list<ir::Block> blocks;
+    for (usize b = 0; b <= bi; b++) blocks.add(f->blocks[b]);
+    for (usize b = 0; b < added.size; b++) blocks.add(added[b]);
+    for (usize b = bi + 1; b < f->blocks.size; b++) blocks.add(f->blocks[b]);
+    f->blocks = blocks;
+
+    // 7. One returned value: it is the call's value.
+    if (ssa) Substitute(f, call.dest, ret_val);
+}
+
+// Inlines the eligible calls in `caller`, again and again (so the calls a
+// callee brings come in too), within the caps.
+static bool InlineInto(ir::Module *m, InlineState *st, u32 caller, list<FnInfo> *info, list<bool> *cycle)
+{
+    bool changed = false;
+    u32 done = 0;
+    // A function on a cycle is expanded once: each copy brings its call back.
+    list<bool> expanded;
+    for (usize i = 0; i < m->functions.size; i++) expanded.add(false);
+    bool caller_has_target;
+    string caller_target = Target(m, caller, &caller_has_target);
+    while (true) {
+        ir::Function f = m->functions[caller];
+        bool capped = done >= MAX_INLINES_PER_FN || FuncSize(&f) > MAX_CALLER_INSTRS;
+        bool found = false;
+        usize bi = 0;
+        usize ii = 0;
+        u32 callee = 0;
+        for (usize b = 0; !found && b < f.blocks.size; b++) {
+            list<ir::Instr> instrs = f.blocks[b].instrs;
+            for (usize i = 0; i < instrs.size; i++) {
+                ir::Instr in = instrs[i];
+                if (in.op != ir::Op::Call || in.a.kind != ir::ValKind::Func) continue;
+                u32 c = in.a.id;
+                if (c == caller) continue;
+                FnInfo ci = (*info)[c];
+                if (!ci.eligible || (capped && !ci.always)) continue;
+                if ((*cycle)[c] && expanded[c]) continue;
+                // A target("avx2") function is no code for a caller of another target.
+                bool has;
+                string t = Target(m, c, &has);
+                if (has && (!caller_has_target || t != caller_target)) continue;
+                // Threshold 0 (below -O2): only always_inline functions.
+                if (!(st->aggressive || ci.always || (st->threshold > 0 && ci.size <= st->threshold))) continue;
+                if ((usize)in.args.count != m->functions[c].params.size) continue;
+                bool has_dest = (in.flags & ir::HAS_DEST) != 0;
+                // A value-returning call needs a callee that returns one, and an
+                // sret call returns through its argument 0.
+                if (has_dest && ci.ret_val_count == 0) continue;
+                if (has_dest && IsAggregate(m, m->types[m->functions[c].sig].elem)) continue;
+                found = true;
+                bi = b;
+                ii = i;
+                callee = c;
+                break;
+            }
+        }
+        if (!found) break;
+        if ((*cycle)[callee]) expanded[callee] = true;
+        ir::Function ce = m->functions[callee];
+        Splice(m, &f, bi, ii, &ce);
+        m->functions[caller] = f;
+        changed = true;
+        done++;
+    }
+    return changed;
+}
+
+// Splices a small self-recursive function's original body into its own
+// call sites, a bounded number of times, once per function.
+static bool SelfInline(ir::Module *m, InlineState *st, u32 fi, list<FnInfo> *info)
+{
+    FnInfo i = (*info)[fi];
+    if (!i.self_recursive || i.size > SELF_INLINE_MAX_COST || i.ret_val_count == 0) return false;
+    string name = m->functions[fi].name;
+    for (usize k = 0; k < st->self_done.size; k++)
+        if (st->self_done[k] == name) return false;
+    st->self_done.add(name);
+    ir::Function snap = m->functions[fi].clone();
+    u32 copies = 0;
+    bool stop = false;
+    // Breadth-first: a round expands the sites there were before it, so the
+    // recursion unrolls evenly (both of fib's calls get a copy).
+    for (u32 round = 0; !stop && round < SELF_INLINE_ROUNDS; round++) {
+        list<u32> sites;
+        ir::Function f = m->functions[fi];
+        for (usize b = 0; b < f.blocks.size; b++) {
+            list<ir::Instr> instrs = f.blocks[b].instrs;
+            for (usize k = 0; k < instrs.size; k++) {
+                ir::Instr in = instrs[k];
+                if (in.op == ir::Op::Call && (in.flags & ir::HAS_DEST) != 0 && in.a.kind == ir::ValKind::Func
+                    && in.a.id == fi && (usize)in.args.count == snap.params.size)
+                    sites.add(in.dest);
+            }
+        }
+        if (sites.size == 0) break;
+        for (usize s = 0; s < sites.size; s++) {
+            ir::Function g = m->functions[fi];
+            if (copies >= SELF_INLINE_COPIES || FuncSize(&g) > SELF_INLINE_MAX_GROWN) {
+                stop = true;
+                break;
+            }
+            bool found = false;
+            usize bi = 0;
+            usize ii = 0;
+            for (usize b = 0; !found && b < g.blocks.size; b++) {
+                list<ir::Instr> instrs = g.blocks[b].instrs;
+                for (usize k = 0; k < instrs.size; k++) {
+                    ir::Instr in = instrs[k];
+                    if (in.op == ir::Op::Call && (in.flags & ir::HAS_DEST) != 0 && in.dest == sites[s]) {
+                        found = true;
+                        bi = b;
+                        ii = k;
+                        break;
+                    }
+                }
+            }
+            if (!found) continue;
+            Splice(m, &g, bi, ii, &snap);
+            m->functions[fi] = g;
+            copies++;
+        }
+    }
+    return copies > 0;
+}
+
+private bool Inline(ir::Module *m, InlineState *st)
+{
+    u32 n = (u32)m->functions.size;
+    list<FnInfo> info;
+    for (u32 i = 0; i < n; i++) info.add(Analyze(m, i));
+    // A noreturn function's call is a cold path, which GCC and clang don't
+    // inline into.
+    dict<string, u32> noreturn;
+    for (usize i = 0; i < m->noreturn.size; i++) noreturn[m->noreturn[i]] = 1;
+    for (u32 i = 0; i < n; i++)
+        if (!info[i].always && noreturn[m->functions[i].name] != 0) info[i].eligible = false;
+    list<bool> cycle = OnCycle(m, &info);
+    bool changed = false;
+    for (u32 caller = 0; caller < n; caller++) {
+        if (InlineInto(m, st, caller, &info, &cycle)) changed = true;
+        // A later caller copies this body as it is now: judge it by that size.
+        ir::Function f = m->functions[caller];
+        info[caller].size = InlineCost(&f);
+    }
+    for (u32 f = 0; f < n; f++)
+        if (SelfInline(m, st, f, &info)) changed = true;
+    return changed;
+}

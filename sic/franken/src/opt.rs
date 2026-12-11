@@ -55,8 +55,9 @@ fn rust_pass(i: usize, cfg: &PassConfig) -> Box<dyn IrPass> {
 }
 
 /// The module through sic/opt's `Run`: `m` is replaced by what came back;
-/// whether a pass changed it.
-fn sic_run(m: &mut Module, mask: u32, round: u32, fixpoint: bool, cfg: &PassConfig, enabled: u32) -> bool {
+/// whether a pass changed it. `self_done` is the SIC inliner's state, kept
+/// from round to round as sic-opt's `Inline` keeps its own.
+fn sic_run(m: &mut Module, mask: u32, self_done: &mut String, fixpoint: bool, cfg: &PassConfig, enabled: u32) -> bool {
     let ptr_size = sic_ir::target::ptr_size();
     let triple = if ptr_size == 4 { "i386-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" };
     let target = sic_sir::Target { triple: triple.to_string(), ptr_size };
@@ -69,7 +70,7 @@ fn sic_run(m: &mut Module, mask: u32, round: u32, fixpoint: bool, cfg: &PassConf
     c.max_iters = cfg.max_iters as u32;
     c.inline_threshold = cfg.inline_threshold as u32;
     c.inline_aggressive = cfg.inline_aggressive;
-    let mut r = bindings::run(&sir, mask, round, fixpoint, &mut c);
+    let mut r = bindings::run(&sir, mask, self_done.as_str(), fixpoint, &mut c);
     let out = if !r.error.is_empty() {
         Err(r.error.to_string_lossy().into_owned())
     } else {
@@ -77,6 +78,7 @@ fn sic_run(m: &mut Module, mask: u32, round: u32, fixpoint: bool, cfg: &PassConf
         sic_sir::read(bytes, &target).map_err(|e| format!("reading SIC's module: {}", e))
     };
     let changed = r.changed;
+    *self_done = r.self_done.to_string_lossy().into_owned();
     bindings::free(&mut r);
     match out {
         Ok(back) => *m = back,
@@ -101,11 +103,12 @@ pub fn ir_passes(m: &mut Module, cfg: &PassConfig) {
         return sic_opt::run_ir_passes(m, cfg);
     }
     if enabled & !sic == 0 {
-        sic_run(m, 0, 0, true, cfg, enabled);
+        sic_run(m, 0, &mut String::new(), true, cfg, enabled);
         return;
     }
     // IrPassManager::run, in Rust and SIC.
     let order: Vec<usize> = (0..7).filter(|i| enabled & (1 << i) != 0).collect();
+    let mut self_done = String::new();
     let mut rust: Vec<Option<Box<dyn IrPass>>> = (0..7)
         .map(|i| (enabled & !sic & (1 << i) != 0).then(|| rust_pass(i, cfg))).collect();
     if !order.is_empty() {
@@ -128,7 +131,7 @@ pub fn ir_passes(m: &mut Module, cfg: &PassConfig) {
                     mask |= 1 << order[k];
                     k += 1;
                 }
-                changed |= sic_run(m, mask, iter as u32, false, cfg, enabled);
+                changed |= sic_run(m, mask, &mut self_done, false, cfg, enabled);
             }
             if !changed { break; }
             if iter + 1 == cfg.max_iters && cfg.debug {
@@ -138,7 +141,7 @@ pub fn ir_passes(m: &mut Module, cfg: &PassConfig) {
     }
     if enabled & DCE != 0 {
         if sic & SLOTS != 0 {
-            sic_run(m, SLOTS, 0, false, cfg, enabled);
+            sic_run(m, SLOTS, &mut self_done, false, cfg, enabled);
         } else {
             passes::asm_imm::prune_dead_blocks(m);
             passes::slots::run(m);
