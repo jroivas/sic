@@ -30,6 +30,7 @@ pub const PARTS: &[Part] = &[
     Part { name: "opt.dce", letter: ' ', built: cfg!(sic_opt), default: false },
     Part { name: "opt.tree-rec", letter: ' ', built: cfg!(sic_opt), default: false },
     Part { name: "opt.slots", letter: ' ', built: cfg!(sic_opt), default: false },
+    Part { name: "opt.asm", letter: ' ', built: cfg!(sic_opt), default: false },
     Part { name: "llvm", letter: 'b', built: cfg!(sic_llvm), default: false },
 ];
 
@@ -116,6 +117,7 @@ pub fn stages(active: &[&str]) -> sic::Stages {
     if active.iter().any(|n| n.starts_with("opt.")) {
         crate::opt::set_active(active);
         stages.ir_passes = crate::opt::ir_passes;
+        if active.contains(&"opt.asm") { stages.specialize_asm = crate::opt::specialize_asm; }
     }
     #[cfg(sic_llvm)]
     if active.contains(&"llvm") { stages.backends = crate::llvm::backends; }

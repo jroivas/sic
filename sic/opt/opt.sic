@@ -21,11 +21,12 @@ const u32 ALGEBRAIC = 16;
 const u32 DCE = 32;
 const u32 TREE_REC = 64;
 const u32 SLOTS = 128;
+const u32 ASM = 256;      // not a pass: specialize_asm, SpecializeAsm below
 static const u32 LOOP_PASSES = 127;   // all but SLOTS
 static const string NAMES = "inline vec-split devirtual ir-fold algebraic dce tree-rec slots";
 
 // The passes written so far: the others run in Rust.
-static const u32 BUILT = INLINE | IR_FOLD | ALGEBRAIC | DCE | SLOTS;
+static const u32 BUILT = INLINE | IR_FOLD | ALGEBRAIC | DCE | SLOTS | ASM;
 
 u32 Built() { return BUILT; }
 
@@ -163,7 +164,33 @@ Output Run(string sir, u32 mask, string self_done, bool fixpoint, Config *c)
     return r;
 }
 
-// Frees what Run allocated.
+// sic-opt's specialize_asm on the module in `sir`, written again; its error
+// (GCC's "impossible constraint in asm") as is.
+Output SpecializeAsm(string sir)
+{
+    Output r;
+    ir::Module m;
+    string err = ir::ReadSir((u8 *)sir.data, sir.size, &m);
+    if (err != "") {
+        r.error = "reading the module: " + err;
+        return r;
+    }
+    err = SpecializeAsmModule(&m);
+    if (err != "") {
+        r.error = err;
+        return r;
+    }
+    std::buffer::Buffer out;
+    if (!ir::WriteSir(&m, m.producer, &out)) {
+        r.error = "out of memory";
+        return r;
+    }
+    r.size = out.size;
+    r.data = out.take();
+    return r;
+}
+
+// Frees what Run or SpecializeAsm allocated.
 void Free(Output *r)
 {
     if (r->data != NULL) del r->data;

@@ -112,7 +112,7 @@ static bool ConstInt(ir::Val v, i64 *out)
     return true;
 }
 
-static bool IsConstVal(ir::Val v)
+private bool IsConstVal(ir::Val v)
 {
     ir::ValKind k = v.kind;
     return !(k == ir::ValKind::None || k == ir::ValKind::Local || k == ir::ValKind::Global

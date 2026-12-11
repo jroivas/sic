@@ -215,6 +215,16 @@ Each step gets its own commit, with the diff clean on what it covers.
      `Function.asms` until the module is written.
    - **SIC gap:** `*p = l` with `p` a `list<T> *` does nothing (PLAN.md).
 5. **`specialize_asm`:** `opt.asm`.
+   **Done (2026-12-11):** `asm.sic`, asm_imm.rs's `specialize_asm` and
+   `resolve_inline_asm` over resolve.sic's `Resolver`; franken's
+   `Stages::specialize_asm` is it with `SIC_PARTS=+opt.asm`, which `+opt`
+   includes.
+   - **Helper names** carry Rust's `DefaultHasher` (SipHash-1-3, keys 0)
+     of the helper text: `StrHash` gives Rust's value on the strings
+     checked against it.
+   - **Errors:** GCC's "impossible constraint in asm" comes out word for
+     word; `diff-opt.sh` now compares the messages when both compilers
+     fail (`DIFF-ERR`). test_0650 expects it.
 6. **`vec-split`, `devirtual`, `tree-rec`.**
 7. **Everything:** the suites with `+opt`, SQLite and speed. Then your QEMU
    and kernel builds, and after those `opt` becomes franken's default.

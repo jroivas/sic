@@ -48,13 +48,16 @@ if [ -n "${SKIP:-}" ]; then
     mv "$W/corpus.kept" "$W/corpus"
 fi
 
-# compare N FILE FLAGS: one entry, a line `same|DIFF|DIFF-RC|DIFF-OBJ N FILE`.
+# compare N FILE FLAGS: one entry, a line
+# `same|DIFF|DIFF-RC|DIFF-ERR|DIFF-OBJ N FILE`.
 compare() {
     local n="$1" f="$2" flags="$3"
     $A $CFLAGS $flags --emit-sir "$f" -o "$W/$n.a.sir" > /dev/null 2> "$W/$n.a.err"; local ra=$?
     $B $CFLAGS $flags --emit-sir "$f" -o "$W/$n.b.sir" > /dev/null 2> "$W/$n.b.err"; local rb=$?
     if [ "$ra" != "$rb" ]; then echo "DIFF-RC $n $f ($ra vs $rb)"; return 0
     elif [ "$ra" = 0 ] && ! cmp -s "$W/$n.a.sir" "$W/$n.b.sir"; then echo "DIFF $n $f"; return 0
+    # Both failed: with the same message (an asm "impossible constraint").
+    elif [ "$ra" != 0 ] && ! cmp -s "$W/$n.a.err" "$W/$n.b.err"; then echo "DIFF-ERR $n $f"; return 0
     elif [ -n "$OBJ" ] && [ "$ra" = 0 ]; then
         $A $CFLAGS $flags -c "$f" -o "$W/$n.a.o" > /dev/null 2>&1
         $B $CFLAGS $flags -c "$f" -o "$W/$n.b.o" > /dev/null 2>&1

@@ -378,7 +378,7 @@ private ir::Terminator JumpTo(u32 block)
 // Each branch whose condition resolves to a constant becomes a jump: Linux's
 // `switch (sizeof(*ptr)) { case 1: asm("cmpxchgb ...") ... }` must not reach
 // the assembler through its dead arms.
-static void FoldConstantBranches(ir::Module *m)
+private void FoldConstantBranches(ir::Module *m)
 {
     for (usize fi = 0; fi < m->functions.size; fi++) {
         ir::Function f = m->functions[fi];
@@ -437,6 +437,28 @@ private dict<u32, u32> BlockIndex(ir::Function *f)
     return index;
 }
 
+// Which blocks of `f` its entry reaches, by index.
+private list<bool> ReachableBlocks(ir::Function *f)
+{
+    list<bool> live;
+    for (usize b = 0; b < f->blocks.size; b++) live.add(false);
+    if (f->blocks.size == 0) return live;
+    dict<u32, u32> index = BlockIndex(f);
+    list<u32> work;
+    work.add(0);
+    while (work.size > 0) {
+        u32 i = work.pop();
+        if (live[i]) continue;
+        live[i] = true;
+        list<u32> succ = Successors(f, f->blocks[i].term);
+        for (usize s = 0; s < succ.size; s++) {
+            u32 x = index[succ[s]];
+            if (x != 0) work.add(x - 1);
+        }
+    }
+    return live;
+}
+
 // Fold constant branches and empty the blocks they cut off, so a call only
 // dead code makes keeps nothing alive (Linux leaves references to what a
 // disabled config doesn't define in such branches). A dead block keeps what
@@ -448,23 +470,10 @@ private void PruneDeadBlocks(ir::Module *m)
     for (usize fi = 0; fi < m->functions.size; fi++) {
         ir::Function f = m->functions[fi];
         if (f.blocks.size == 0) continue;
-        dict<u32, u32> index = BlockIndex(&f);
-        list<bool> live;
-        for (usize b = 0; b < f.blocks.size; b++) live.add(false);
-        list<u32> work;
-        work.add(0);
+        list<bool> live = ReachableBlocks(&f);
         usize nlive = 0;
-        while (work.size > 0) {
-            u32 i = work.pop();
-            if (live[i]) continue;
-            live[i] = true;
-            nlive++;
-            list<u32> succ = Successors(&f, f.blocks[i].term);
-            for (usize s = 0; s < succ.size; s++) {
-                u32 x = index[succ[s]];
-                if (x != 0) work.add(x - 1);
-            }
-        }
+        for (usize b = 0; b < live.size; b++)
+            if (live[b]) nlive++;
         if (nlive == f.blocks.size) continue;
         list<bool> used;
         u32 n = ir::ValCount(&f);

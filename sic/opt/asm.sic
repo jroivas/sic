@@ -1,0 +1,509 @@
+// Inline-assembly "i" operands known only after optimization: sic-opt's
+// asm_imm.rs specialize_asm and resolve_inline_asm, run after the IR passes.
+//
+// GCC and Clang accept an "i" operand that becomes a constant once the
+// statement is optimized: Linux's arch_static_branch(key, branch) is an
+// always_inline function whose asm goto takes "i"(key). The front end passes
+// such operands as trailing arguments of a call to an assembler-text helper;
+// here each one is traced back (resolve.sic) to a constant or a symbol plus
+// an offset, printed into a copy of the helper text, and the call is pointed
+// at that copy without them. An operand that doesn't resolve, in a function
+// that is emitted, is GCC's "impossible constraint in asm".
+module opt;
+
+import std;
+import ir;
+
+// Brackets an operand placeholder in a helper body (sic-ir's AsmDeferred).
+static const u8 MARK = 1;
+
+static bool PlainSym(string s)
+{
+    for (usize i = 0; i < s.size; i++) {
+        u8 c = s.data[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '.' || c == '$';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// `s+off` as assembler text, the name quoted unless it is plain.
+static string SymOff(string s, i64 off)
+{
+    string t = s;
+    if (!PlainSym(s)) {
+        t = "\"";
+        for (usize i = 0; i < s.size; i++) t = s.data[i] == '"' ? t + "\\\"" : t + s[i:i + 1];
+        t = t + "\"";
+    }
+    if (off == 0) return t;
+    if (off > 0) return t + "+" + std::Fmt("{}", off);
+    return t + std::Fmt("{}", off);
+}
+
+// An immediate as GCC prints it: `$v` bare, `v` with %c or %a, `-v` with %n;
+// a symbol `$sym+off`, `sym+off`, and with %a `sym+off(%rip)`.
+static bool PrintImm(Imm v, u8 m, string *out)
+{
+    if (!v.sym) {
+        if (m == '$') *out = "$" + std::Fmt("{}", v.v);
+        else if (m == 'c' || m == 'a') *out = std::Fmt("{}", v.v);
+        else if (m == 'n') *out = std::Fmt("{}", (i64)(0 - (u64)v.v));
+        else return false;
+        return true;
+    }
+    if (m == '$') *out = "$" + SymOff(v.name, v.v);
+    else if (m == 'c') *out = SymOff(v.name, v.v);
+    else if (m == 'a') *out = SymOff(v.name, v.v) + "(%rip)";
+    else return false;
+    return true;
+}
+
+// `body` with each placeholder replaced by its operand, and the helper's
+// unique-number placeholder (`<mark>U<mark>`: its local labels, %=) by `uid`.
+static bool Substitute(string body, list<Imm> *vals, string uid, string *out)
+{
+    string o = "";
+    usize i = 0;
+    usize start = 0;
+    while (i < body.size) {
+        if (body.data[i] != MARK) {
+            i++;
+            continue;
+        }
+        o = o + body[start:i];
+        usize j = i + 1;
+        while (j < body.size && body.data[j] != MARK) j++;
+        if (j == body.size) return false;
+        string ph = body[i + 1:j];
+        i = j + 1;
+        start = i;
+        if (ph == "U") {
+            o = o + uid;
+            continue;
+        }
+        if (ph.size == 0) return false;
+        u8 m = ph.data[ph.size - 1];
+        // The operand number: digits, as Rust's usize parse takes them.
+        usize k = 0;
+        usize p = 0;
+        if (p < ph.size - 1 && ph.data[p] == '+') p++;
+        if (p == ph.size - 1) return false;
+        for (; p < ph.size - 1; p++) {
+            u8 c = ph.data[p];
+            if (c < '0' || c > '9') return false;
+            k = k * 10 + (usize)(c - '0');
+        }
+        if (k >= vals->size) return false;
+        string text;
+        if (!PrintImm((*vals)[k], m, &text)) return false;
+        o = o + text;
+    }
+    *out = o + body[start:body.size];
+    return true;
+}
+
+// The arguments of an InlineAsm that its constraints want as immediates
+// (i, n, ...): one per argument, in order (register outputs have none, the
+// clobbers come last).
+static list<bool> ImmediateArgs(string constraints)
+{
+    list<bool> out;
+    usize start = 0;
+    for (usize i = 0; i <= constraints.size; i++) {
+        if (i < constraints.size && constraints.data[i] != ',') continue;
+        string c = constraints[start:i];
+        start = i + 1;
+        if (c.size > 0 && c.data[0] == '~') continue;
+        if (c.size > 0 && c.data[0] == '=' && !(c.size > 1 && c.data[1] == '*')) continue;
+        bool imm = c.size > 0;
+        for (usize j = 0; imm && j < c.size; j++) {
+            u8 ch = c.data[j];
+            imm = ch == 'i' || ch == 'n' || ch == 'I' || ch == 'J' || ch == 'K' || ch == 'L' || ch == 'M'
+                || ch == 'N' || ch == 'e' || ch == 'Z';
+        }
+        out.add(imm);
+    }
+    return out;
+}
+
+// ── Rust's DefaultHasher (SipHash-1-3, keys 0) of a str ─────────────────────
+
+private struct Sip {
+    u64 v0;
+    u64 v1;
+    u64 v2;
+    u64 v3;
+};
+
+static void SipRound(Sip *s)
+{
+    s->v0 += s->v1;
+    s->v1 = s->v1 <<< 13;
+    s->v1 ^= s->v0;
+    s->v0 = s->v0 <<< 32;
+    s->v2 += s->v3;
+    s->v3 = s->v3 <<< 16;
+    s->v3 ^= s->v2;
+    s->v0 += s->v3;
+    s->v3 = s->v3 <<< 21;
+    s->v3 ^= s->v0;
+    s->v2 += s->v1;
+    s->v1 = s->v1 <<< 17;
+    s->v1 ^= s->v2;
+    s->v2 = s->v2 <<< 32;
+}
+
+// What `s.hash(&mut DefaultHasher::new())` then `finish()` give: the bytes of
+// `s`, then 0xff (a str is hashed so, to be prefix-free).
+private u64 StrHash(string s)
+{
+    Sip h;
+    h.v0 = 0x736f6d6570736575;
+    h.v1 = 0x646f72616e646f6d;
+    h.v2 = 0x6c7967656e657261;
+    h.v3 = 0x7465646279746573;
+    usize len = s.size + 1;
+    u64 word = 0;
+    u32 fill = 0;
+    for (usize i = 0; i < len; i++) {
+        u64 b = i < s.size ? (u64)s.data[i] : 0xff;
+        word |= b << (8 * fill);
+        fill++;
+        if (fill == 8) {
+            h.v3 ^= word;
+            SipRound(&h);
+            h.v0 ^= word;
+            word = 0;
+            fill = 0;
+        }
+    }
+    u64 last = word | ((u64)(len & 0xff) << 56);
+    h.v3 ^= last;
+    SipRound(&h);
+    h.v0 ^= last;
+    h.v2 ^= 0xff;
+    SipRound(&h);
+    SipRound(&h);
+    SipRound(&h);
+    return h.v0 ^ h.v1 ^ h.v2 ^ h.v3;
+}
+
+static string Hex16(u64 v)
+{
+    string digits = "0123456789abcdef";
+    string out = "";
+    for (i32 sh = 60; sh >= 0; sh -= 4) {
+        usize d = (usize)((v >> (u64)sh) & 15);
+        out = out + digits[d:d + 1];
+    }
+    return out;
+}
+
+// For a test: the helper hash of `s`, in hex.
+string HelperHash(string s) { return Hex16(StrHash(s)); }
+
+// ── resolve_inline_asm ──────────────────────────────────────────────────────
+
+static void AddUsed(ir::Module *m, list<string> *names)
+{
+    for (usize i = 0; i < names->size; i++) {
+        bool have = false;
+        for (usize j = 0; !have && j < m->used_functions.size; j++) have = m->used_functions[j] == (*names)[i];
+        if (!have) m->used_functions.add((*names)[i]);
+    }
+}
+
+// What a symbol name is in the module: a global first, then a function, then
+// an extern. False for none.
+static bool SymbolVal(ir::Module *m, string name, ir::Val *out)
+{
+    ir::Val v;
+    for (usize i = 0; i < m->globals.size; i++) {
+        if (m->globals[i].name == name) {
+            v.kind = ir::ValKind::Global;
+            v.id = (u32)i;
+            *out = v;
+            return true;
+        }
+    }
+    for (usize i = 0; i < m->functions.size; i++) {
+        if (m->functions[i].name == name) {
+            v.kind = ir::ValKind::Func;
+            v.id = (u32)i;
+            *out = v;
+            return true;
+        }
+    }
+    for (usize i = 0; i < m->externs.size; i++) {
+        if (m->externs[i].name == name) {
+            v.kind = ir::ValKind::Extern;
+            v.id = (u32)i;
+            *out = v;
+            return true;
+        }
+    }
+    return false;
+}
+
+static string ImpossibleConstraint(string at, string fname)
+{
+    return at + ": error: impossible constraint in asm: an \"i\" operand is not a constant (or a symbol's address) after optimization (in '" + fname + "')";
+}
+
+// LLVM's inline assembly: an immediate operand is the constant, or the
+// symbol plus offset, the value resolves to. Unoptimized, an always_inline
+// function's parameter still goes through its stack slot, which LLVM would
+// not see through.
+static string ResolveInlineAsm(ir::Module *m)
+{
+    ir::Live live = ir::LiveItems(m);
+    // The rewrites: function, block, instruction, argument, value.
+    list<u32> rw_f;
+    list<u32> rw_b;
+    list<u32> rw_i;
+    list<u32> rw_k;
+    list<Imm> rw_v;
+    list<string> used_fns;
+    for (usize fi = 0; fi < m->functions.size; fi++) {
+        ir::Function f = m->functions[fi];
+        if (f.linkage == ir::Linkage::Internal && !live.funcs[fi]) continue;
+        list<bool> lb = ReachableBlocks(&f);
+        Resolver r = NewResolver(m, f);
+        for (usize b = 0; b < f.blocks.size; b++) {
+            if (!lb[b]) continue;
+            list<ir::Instr> instrs = f.blocks[b].instrs;
+            for (usize i = 0; i < instrs.size; i++) {
+                ir::Instr in = instrs[i];
+                if (in.op != ir::Op::InlineAsm) continue;
+                ir::Asm a = f.asms[(u32)in.imm];
+                list<bool> imm = ImmediateArgs(m->strings[a.constraints]);
+                for (usize k = 0; k < imm.size; k++) {
+                    if (!imm[k] || k >= a.args.count) continue;
+                    ir::Val v = f.asm_operands[a.args.first + (u32)k].v;
+                    ir::ValKind vk = v.kind;
+                    if (IsConstVal(v) || vk == ir::ValKind::Global || vk == ir::ValKind::Func
+                        || vk == ir::ValKind::Extern)
+                        continue;
+                    Imm x;
+                    if (!Resolve(&r, v, 0, &x)) return ImpossibleConstraint(m->strings[a.at], f.name);
+                    rw_f.add((u32)fi);
+                    rw_b.add((u32)b);
+                    rw_i.add((u32)i);
+                    rw_k.add((u32)k);
+                    rw_v.add(x);
+                }
+            }
+        }
+        for (usize i = 0; i < r.used_fns.size; i++) used_fns.add(r.used_fns[i]);
+    }
+    // From the end, so the indexes of earlier instructions stay right; the
+    // rewrites of one instruction in their order.
+    usize end = rw_f.size;
+    while (end > 0) {
+        usize start = end - 1;
+        while (start > 0 && rw_f[start - 1] == rw_f[end - 1] && rw_b[start - 1] == rw_b[end - 1]
+               && rw_i[start - 1] == rw_i[end - 1])
+            start--;
+        u32 fi = rw_f[start];
+        u32 bi = rw_b[start];
+        u32 ii = rw_i[start];
+        u32 asm_ix = (u32)m->functions[fi].blocks[bi].instrs[ii].imm;
+        for (usize q = start; q < end; q++) {
+            Imm v = rw_v[q];
+            ir::Val val;
+            i64 off = 0;
+            if (!v.sym) {
+                val = IntConst(v.v);
+            } else {
+                if (!SymbolVal(m, v.name, &val)) continue;
+                off = v.v;
+            }
+            ir::Function f = m->functions[fi];
+            list<ir::Instr> instrs = f.blocks[bi].instrs;
+            if (off != 0) {
+                // symbol + offset: an address computation LLVM folds.
+                ir::Instr po;
+                po.op = ir::Op::PtrOffset;
+                po.dest = f.next_val;
+                f.next_val++;
+                po.a = val;
+                po.b = IntConst(off);
+                list<ir::Instr> withp;
+                for (usize i = 0; i < instrs.size; i++) {
+                    if (i == ii) withp.add(po);
+                    withp.add(instrs[i]);
+                }
+                f.blocks[bi].instrs = withp;
+                val.kind = ir::ValKind::Local;
+                val.id = po.dest;
+                val.bits = 0;
+            }
+            ir::Asm a = f.asms[asm_ix];
+            f.asm_operands[a.args.first + rw_k[q]].v = val;
+            m->functions[fi] = f;
+        }
+        end = start;
+    }
+    AddUsed(m, &used_fns);
+    return "";
+}
+
+// ── specialize_asm ──────────────────────────────────────────────────────────
+
+// The deferred helper `name` (the last of the name, as Rust's map keeps).
+static u32 FindDeferred(ir::Module *m, string name)
+{
+    for (usize i = m->asm_deferred.size; i > 0; i--)
+        if (m->asm_deferred[i - 1].helper == name) return (u32)i - 1;
+    return 0xFFFFFFFF;
+}
+
+// A function type returning `ret` with the first `n` parameters of type `sig`.
+static u32 HelperSig(ir::Module *m, u32 sig, u32 n)
+{
+    ir::Type s = m->types[sig];
+    ir::Type t;
+    t.kind = ir::TypeKind::Function;
+    t.elem = s.elem;
+    t.params.first = (u32)m->nums.size;
+    t.params.count = n;
+    for (u32 i = 0; i < n; i++) m->nums.add(m->nums[s.params.first + i]);
+    return m->type(&t);
+}
+
+// Finishes the inline-assembly helpers after the IR passes: folds constant
+// branches, specializes every deferred helper call in reachable code of the
+// functions that are emitted, and keeps only the helpers such code still
+// calls (a helper of dead code may not even assemble). The error, or "".
+private string SpecializeAsmModule(ir::Module *m)
+{
+    // An asm on a branch a constant rules out is neither assembled nor resolved.
+    bool native = false;
+    for (usize fi = 0; !native && fi < m->functions.size; fi++) {
+        ir::Function f = m->functions[fi];
+        for (usize b = 0; !native && b < f.blocks.size; b++) {
+            list<ir::Instr> instrs = f.blocks[b].instrs;
+            for (usize i = 0; !native && i < instrs.size; i++) native = instrs[i].op == ir::Op::InlineAsm;
+        }
+    }
+    if (native || m->asm_text_helpers.size > 0) FoldConstantBranches(m);
+    string err = ResolveInlineAsm(m);
+    if (err != "") return err;
+    if (m->asm_text_helpers.size == 0) return "";
+    // The bodies of the deferred helpers, by name (the last of a name).
+    dict<string, u32> body_ix;
+    for (usize i = 0; i < m->asm_text_helpers.size; i++)
+        if (FindDeferred(m, m->asm_text_helpers[i].a) != 0xFFFFFFFF) body_ix[m->asm_text_helpers[i].a] = (u32)i + 1;
+    ir::Live live = ir::LiveItems(m);
+    list<ir::Pair> new_helpers;
+    dict<string, u32> new_ix;
+    // The rewrites: function, block, instruction, helper name, the extern
+    // and how many of its parameters stay.
+    list<u32> rw_f;
+    list<u32> rw_b;
+    list<u32> rw_i;
+    list<string> rw_name;
+    list<u32> rw_ext;
+    list<u32> rw_n;
+    list<string> used_fns;
+    // Helpers that live (emitted, reachable) code calls.
+    dict<string, u32> called;
+    usize nhelpers = m->asm_text_helpers.size;
+    for (usize fi = 0; fi < m->functions.size; fi++) {
+        ir::Function f = m->functions[fi];
+        if (f.linkage == ir::Linkage::Internal && !live.funcs[fi]) continue;
+        list<bool> lb = ReachableBlocks(&f);
+        Resolver r = NewResolver(m, f);
+        for (usize b = 0; b < f.blocks.size; b++) {
+            if (!lb[b]) continue;
+            list<ir::Instr> instrs = f.blocks[b].instrs;
+            for (usize i = 0; i < instrs.size; i++) {
+                ir::Instr in = instrs[i];
+                if (in.op != ir::Op::Call || in.a.kind != ir::ValKind::Extern) continue;
+                ir::Extern ext = m->externs[in.a.id];
+                called[ext.name] = 1;
+                u32 di = FindDeferred(m, ext.name);
+                if (di == 0xFFFFFFFF) continue;
+                ir::AsmDeferred d = m->asm_deferred[di];
+                string at = std::Fmt("{}:{}:{}", d.has_file ? d.file : "<unknown>", d.line, d.col);
+                list<Imm> vals;
+                for (u32 k = (u32)d.first_imm; k < in.args.count; k++) {
+                    Imm v;
+                    if (!Resolve(&r, f.operands[in.args.first + k], 0, &v)) return ImpossibleConstraint(at, f.name);
+                    u32 q = k - (u32)d.first_imm;
+                    if (q < d.int_only.count && m->nums[d.int_only.first + q] != 0 && v.sym)
+                        return ImpossibleConstraint(at, f.name);
+                    vals.add(v);
+                }
+                // Identical copies of one statement share a helper. Every
+                // helper gets its own label number, also those of two
+                // statements with the same text: all bodies land in one
+                // assembler file (Linux's WARN()s).
+                string body = m->asm_text_helpers[body_ix[ext.name] - 1].b;
+                string pre;
+                if (!Substitute(body, &vals, "", &pre)) return ImpossibleConstraint(at, f.name);
+                string name = ext.name + "_" + Hex16(StrHash(pre));
+                if (new_ix[name] == 0) {
+                    string uid = std::Fmt("{}", nhelpers + new_helpers.size);
+                    string text;
+                    if (!Substitute(body, &vals, uid, &text)) return ImpossibleConstraint(at, f.name);
+                    ir::Pair h;
+                    h.a = name;
+                    h.b = text;
+                    new_helpers.add(h);
+                    new_ix[name] = 1;
+                }
+                called[name] = 1;
+                rw_f.add((u32)fi);
+                rw_b.add((u32)b);
+                rw_i.add((u32)i);
+                rw_name.add(name);
+                rw_ext.add(in.a.id);
+                rw_n.add((u32)d.first_imm);
+            }
+        }
+        for (usize i = 0; i < r.used_fns.size; i++) used_fns.add(r.used_fns[i]);
+    }
+    for (usize q = 0; q < rw_f.size; q++) {
+        ir::Val callee;
+        bool found = false;
+        for (usize i = 0; !found && i < m->functions.size; i++) {
+            if (m->functions[i].name != rw_name[q]) continue;
+            callee.kind = ir::ValKind::Func;
+            callee.id = (u32)i;
+            found = true;
+        }
+        for (usize i = 0; !found && i < m->externs.size; i++) {
+            if (m->externs[i].name != rw_name[q]) continue;
+            callee.kind = ir::ValKind::Extern;
+            callee.id = (u32)i;
+            found = true;
+        }
+        if (!found) {
+            ir::Extern e;
+            e.name = rw_name[q];
+            e.sig = HelperSig(m, m->externs[rw_ext[q]].sig, rw_n[q]);
+            callee.kind = ir::ValKind::Extern;
+            callee.id = (u32)m->externs.size;
+            m->externs.add(e);
+        }
+        ir::Function f = m->functions[rw_f[q]];
+        list<ir::Instr> instrs = f.blocks[rw_b[q]].instrs;
+        instrs[rw_i[q]].a = callee;
+        if (instrs[rw_i[q]].args.count > rw_n[q]) instrs[rw_i[q]].args.count = rw_n[q];
+    }
+    list<ir::Pair> helpers;
+    for (usize i = 0; i < m->asm_text_helpers.size; i++) {
+        ir::Pair h = m->asm_text_helpers[i];
+        if (FindDeferred(m, h.a) == 0xFFFFFFFF && called[h.a] != 0) helpers.add(h);
+    }
+    for (usize i = 0; i < new_helpers.size; i++)
+        if (called[new_helpers[i].a] != 0) helpers.add(new_helpers[i]);
+    m->asm_text_helpers = helpers;
+    AddUsed(m, &used_fns);
+    list<ir::AsmDeferred> none;
+    m->asm_deferred = none;
+    return "";
+}

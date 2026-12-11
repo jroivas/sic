@@ -18,9 +18,10 @@ mod bindings {
 }
 
 /// The IR passes in pipeline order, as sic/opt's bits (`1 << index`) and the
-/// stages `opt.<name>`. All but `slots` are sic-opt's `-f` names; `slots` is
-/// what runs after the loop when `dce` is on.
-const PASSES: [&str; 8] = ["inline", "vec-split", "devirtual", "ir-fold", "algebraic", "dce", "tree-rec", "slots"];
+/// stages `opt.<name>`. The first seven are sic-opt's `-f` names; `slots` is
+/// what runs after the loop when `dce` is on, and `asm` is specialize_asm,
+/// after the IR stage.
+const PASSES: [&str; 9] = ["inline", "vec-split", "devirtual", "ir-fold", "algebraic", "dce", "tree-rec", "slots", "asm"];
 const SLOTS: u32 = 1 << 7;
 const DCE: u32 = 1 << 5;
 
@@ -88,6 +89,24 @@ fn sic_run(m: &mut Module, mask: u32, self_done: &mut String, fixpoint: bool, cf
         }
     }
     changed
+}
+
+/// `Stages::specialize_asm`: sic/opt's, through `.sir`.
+pub fn specialize_asm(m: &mut Module) -> Result<(), String> {
+    let ptr_size = sic_ir::target::ptr_size();
+    let triple = if ptr_size == 4 { "i386-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" };
+    let target = sic_sir::Target { triple: triple.to_string(), ptr_size };
+    let sir = sic_sir::write(m, &target, &format!("sic {}", env!("CARGO_PKG_VERSION")));
+    let mut r = bindings::specialize_asm(&sir);
+    let out = if !r.error.is_empty() {
+        Err(r.error.to_string_lossy().into_owned())
+    } else {
+        let bytes = if r.size == 0 || r.data.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(r.data, r.size as usize) } };
+        sic_sir::read(bytes, &target).map_err(|e| format!("reading SIC's module: {}", e))
+    };
+    bindings::free(&mut r);
+    *m = out?;
+    Ok(())
 }
 
 /// `Stages::ir_passes`: sic-opt's run_ir_passes with the passes `SIC_PARTS`
