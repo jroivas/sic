@@ -73,6 +73,9 @@ pub struct Stages {
     /// A lowerer set up from the command line, run on the unit.
     pub lower: fn(Lowerer, &TranslationUnit) -> sic_frontend::Result<sic_ir::Module>,
     pub ir_passes: fn(&mut sic_ir::Module, &PassConfig),
+    /// After the IR passes: inline-asm `"i"` operands that only optimization
+    /// made constant, or the error for one that isn't.
+    pub specialize_asm: fn(&mut sic_ir::Module) -> std::result::Result<(), String>,
     /// The back ends: the first is the default, unless the build's back-end
     /// order (`SIC_BACKEND_ORDER`) says otherwise.
     pub backends: fn() -> Vec<Box<dyn Backend>>,
@@ -93,6 +96,7 @@ impl Stages {
         ast_passes: sic_opt::run_ast_passes,
         lower: |lowerer, tu| lowerer.lower(tu),
         ir_passes: sic_opt::run_ir_passes,
+        specialize_asm: sic_opt::ir::asm_imm::specialize_asm,
         backends: rust_backends,
         sir_roundtrip: None,
         sic: "",
@@ -1664,7 +1668,7 @@ fn build_ir(path: &str, args: &Args) -> Result<sic_ir::Module, Box<dyn std::erro
         eprintln!("{}", print_module(&ir_module));
     }
     // Inline-asm `"i"` operands that only optimization made constant.
-    sic_opt::ir::asm_imm::specialize_asm(&mut ir_module)?;
+    (stages().specialize_asm)(&mut ir_module)?;
     sir_roundtrip(&mut ir_module)?;
     Ok(ir_module)
 }
@@ -1921,7 +1925,7 @@ fn emit_folder_module(dir: &str, args: &Args) -> Result<(), Box<dyn std::error::
     sir_roundtrip(&mut ir_module)?;
     // A module is optimized like any other unit: `-O2 --emit-module`.
     (stages().ir_passes)(&mut ir_module, &pass_config(args));
-    sic_opt::ir::asm_imm::specialize_asm(&mut ir_module)?;
+    (stages().specialize_asm)(&mut ir_module)?;
     sir_roundtrip(&mut ir_module)?;
 
     // Codegen to a temp object and archive it into `lib<name>.a`. The object
