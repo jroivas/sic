@@ -25,7 +25,7 @@ static const u32 LOOP_PASSES = 127;   // all but SLOTS
 static const string NAMES = "inline vec-split devirtual ir-fold algebraic dce tree-rec slots";
 
 // The passes written so far: the others run in Rust.
-static const u32 BUILT = DCE;
+static const u32 BUILT = IR_FOLD | ALGEBRAIC | DCE;
 
 u32 Built() { return BUILT; }
 
@@ -64,6 +64,8 @@ static string Name(u32 bit)
 // Runs pass `bit` once.
 static bool RunPass(ir::Module *m, u32 bit, Config *c)
 {
+    if (bit == IR_FOLD) return IrFold(m);
+    if (bit == ALGEBRAIC) return Algebraic(m);
     if (bit == DCE) return Dce(m);
     return false;
 }

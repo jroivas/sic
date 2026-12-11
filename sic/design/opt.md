@@ -166,6 +166,21 @@ Each step gets its own commit, with the diff clean on what it covers.
 2. **`ir-fold`, `algebraic`, `dce`,** with `apply_replacements` and
    `prune_defs`. `algebraic` uses fold's constant helpers. `-O0` then needs
    only `inline` from Rust.
+   **Done (2026-12-11):** `fold.sic`, `algebraic.sic`, and `replace.sic`
+   (`apply_replacements`, `prune_defs`, the constant helpers, and Rust's
+   `==` on a `Val`: floats as floats, byte constants by content).
+   `diff-opt.sh` finds all 923 files the same at `-O0`, `-O2` and `-O2
+   -march=haswell`, and `sic/build.sh --test` passes; folding
+   changes the IR of 18 of the first 100 compile tests, so the diff sees
+   it.
+   - **Exact arithmetic:** fold.rs computes in `i128`, where a `UInt` above
+     `i64::MAX` stays positive. SIC's `i128` gives the same divisions,
+     remainders and comparisons; the other operations keep only the low 64
+     bits, so they are done in `u64`.
+   - **Memory:** two inputs need far more than the rest: SQLite at `-O3`
+     (15.6 GB in Rust alone) and test_0662 (about 15 GB at `-O2
+     -march=haswell`). Run diff-opt.sh with few jobs, and `-O3` without
+     SQLite (`SQLITE_DIR=/nonexistent`).
 3. **`inline`.** With it, `-O0` and `-O1` are all SIC.
 4. **`slots` and `prune_dead_blocks`.**
 5. **`specialize_asm`:** `opt.asm`.

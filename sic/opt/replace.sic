@@ -1,0 +1,222 @@
+// Values standing for others: sic-opt's apply_replacements and prune_defs
+// (ir/mod.rs), and what the passes share about constant operands (fold.rs's
+// as_int, as_uint, wrap_int, and Rust's `==` on a Val).
+module opt;
+
+import std;
+import ir;
+
+// value → the value that replaces it, by ir::ValIndex.
+private struct Repl {
+    list<ir::Val> to;
+    list<bool> has;
+    bool some;
+};
+
+private Repl NewRepl(ir::Function *f)
+{
+    Repl r;
+    ir::Val none;
+    u32 n = ir::ValCount(f);
+    for (u32 i = 0; i < n; i++) {
+        r.to.add(none);
+        r.has.add(false);
+    }
+    return r;
+}
+
+private void SetRepl(ir::Function *f, Repl *r, u32 id, ir::Val v)
+{
+    u32 i = ir::ValIndex(f, id);
+    if (i == ir::NO_INDEX) return;
+    r->to[i] = v;
+    r->has[i] = true;
+    r->some = true;
+}
+
+// `v`, or what replaces it, following chains (a replacement that is itself
+// replaced).
+static ir::Val Resolve(ir::Function *f, Repl *r, ir::Val v)
+{
+    for (u32 guard = 0; guard <= 10000 && v.kind == ir::ValKind::Local; guard++) {
+        u32 i = ir::ValIndex(f, v.id);
+        if (i == ir::NO_INDEX || !r->has[i]) break;
+        ir::Val to = r->to[i];
+        if (to.kind == ir::ValKind::Local && to.id == v.id) break;
+        v = to;
+    }
+    return v;
+}
+
+// Every use of a replaced value, in instructions and terminators, becomes its
+// replacement. A Store's value stays: a store of a constant is i32 wide to
+// the back ends, so a folded constant there would change the store's width.
+private void ApplyRepl(ir::Function *f, Repl *r)
+{
+    if (!r->some) return;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op == ir::Op::Store) {
+                instrs[i].b = Resolve(f, r, in.b);
+                continue;
+            }
+            instrs[i].a = Resolve(f, r, in.a);
+            instrs[i].b = Resolve(f, r, in.b);
+            instrs[i].c = Resolve(f, r, in.c);
+            for (u32 j = 0; j < in.args.count; j++)
+                f->operands[in.args.first + j] = Resolve(f, r, f->operands[in.args.first + j]);
+            if (in.op == ir::Op::InlineAsm) {
+                ir::Asm a = f->asms[(u32)in.imm];
+                for (u32 j = 0; j < a.outputs.count; j++)
+                    f->asm_operands[a.outputs.first + j].v = Resolve(f, r, f->asm_operands[a.outputs.first + j].v);
+                for (u32 j = 0; j < a.args.count; j++)
+                    f->asm_operands[a.args.first + j].v = Resolve(f, r, f->asm_operands[a.args.first + j].v);
+            }
+        }
+        ir::TermKind k = f->blocks[b].term.kind;
+        if (k == ir::TermKind::Ret || k == ir::TermKind::CondJump || k == ir::TermKind::Switch)
+            f->blocks[b].term.v = Resolve(f, r, f->blocks[b].term.v);
+    }
+}
+
+// The instructions that define a replaced value go, unless something still
+// uses it (a Store's value, which ApplyRepl leaves). Only pure ones are
+// ever replaced.
+private void PruneDefs(ir::Function *f, Repl *r)
+{
+    if (!r->some) return;
+    list<bool> used;
+    u32 n = ir::ValCount(f);
+    for (u32 i = 0; i < n; i++) used.add(false);
+    ir::MarkUsed(f, &used);
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        list<ir::Instr> kept;
+        bool dropped = false;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (ir::HasDest(in)) {
+                u32 x = ir::ValIndex(f, in.dest);
+                if (x != ir::NO_INDEX && r->has[x] && !used[x]) {
+                    dropped = true;
+                    continue;
+                }
+            }
+            kept.add(in);
+        }
+        if (dropped) f->blocks[b].instrs = kept;
+    }
+}
+
+// ── Constant operands ───────────────────────────────────────────────────────
+
+// An integer constant's value, as fold.rs's as_int: an i128, so a UInt
+// above i64's range stays positive. False for anything else.
+private bool AsInt(ir::Val v, i128 *out)
+{
+    if (v.kind == ir::ValKind::Int) *out = (i128)(i64)v.bits;
+    else if (v.kind == ir::ValKind::UInt || v.kind == ir::ValKind::Bool) *out = (i128)v.bits;
+    else return false;
+    return true;
+}
+
+// As as_uint: the bits, an Int's as u64.
+private bool AsUint(ir::Val v, u64 *out)
+{
+    if (v.kind != ir::ValKind::Int && v.kind != ir::ValKind::UInt && v.kind != ir::ValKind::Bool) return false;
+    *out = v.bits;
+    return true;
+}
+
+private bool AsFloat(ir::Val v, f64 *out)
+{
+    if (v.kind != ir::ValKind::Float) return false;
+    u64 bits = v.bits;
+    *out = *(f64 *)&bits;
+    return true;
+}
+
+private bool IsIntConst(ir::Val v, i128 want)
+{
+    i128 x;
+    return AsInt(v, &x) && x == want;
+}
+
+private ir::Val IntConst(i64 v)
+{
+    ir::Val c;
+    c.kind = ir::ValKind::Int;
+    c.bits = (u64)v;
+    return c;
+}
+
+// The width of an integer type (Bool: 1), or 0 for another type: int_bits.
+private u32 IntBits(ir::Module *m, u32 ty)
+{
+    ir::Type t = m->types[ty];
+    if (t.kind == ir::TypeKind::Int) return t.bits;
+    if (t.kind == ir::TypeKind::Bool) return 1;
+    return 0;
+}
+
+// `v` wrapped to `ty`'s width, as the constant of that type: wrap_int.
+private ir::Val WrapInt(ir::Module *m, i128 v, u32 ty)
+{
+    ir::Val c;
+    ir::Type t = m->types[ty];
+    if (t.kind == ir::TypeKind::Bool) {
+        c.kind = ir::ValKind::Bool;
+        c.bits = v != 0 ? 1 : 0;
+        return c;
+    }
+    if (t.kind != ir::TypeKind::Int) return IntConst((i64)(u64)v);
+    u32 bits = t.bits < 1 ? 1 : t.bits > 64 ? 64 : t.bits;
+    u64 raw = (u64)v;
+    if (bits < 64) raw &= ((u64)1 << bits) - 1;
+    if (t.is_signed) {
+        u32 shift = 64 - bits;
+        c.kind = ir::ValKind::Int;
+        c.bits = (u64)(((i64)(raw << shift)) >> shift);
+    } else {
+        c.kind = ir::ValKind::UInt;
+        c.bits = raw;
+    }
+    return c;
+}
+
+static bool SameConst(ir::Module *m, u32 a, u32 b)
+{
+    ir::Const x = m->consts[a];
+    ir::Const y = m->consts[b];
+    if (x.bytes != y.bytes || x.relocs.count != y.relocs.count) return false;
+    for (u32 i = 0; i < x.relocs.count; i++) {
+        ir::Reloc p = m->relocs[x.relocs.first + i];
+        ir::Reloc q = m->relocs[y.relocs.first + i];
+        if (p.offset != q.offset || p.kind != q.kind || p.target != q.target || p.addend != q.addend) return false;
+    }
+    return true;
+}
+
+// Rust's `==` on two Vals: same variant and value; floats compare as
+// floats (0.0 == -0.0, a NaN equals nothing), byte constants by content.
+private bool ValEq(ir::Module *m, ir::Val a, ir::Val b)
+{
+    if (a.kind != b.kind) return false;
+    ir::ValKind k = a.kind;
+    if (k == ir::ValKind::Float) {
+        f64 x;
+        f64 y;
+        AsFloat(a, &x);
+        AsFloat(b, &y);
+        return x == y;
+    }
+    if (k == ir::ValKind::Null || k == ir::ValKind::Undef || k == ir::ValKind::Zeroinit || k == ir::ValKind::None)
+        return true;
+    if (k == ir::ValKind::Bytes || k == ir::ValKind::Aggregate || k == ir::ValKind::F80)
+        return a.id == b.id || SameConst(m, a.id, b.id);
+    if (k == ir::ValKind::Int || k == ir::ValKind::UInt || k == ir::ValKind::Bool)
+        return a.bits == b.bits;
+    return a.id == b.id;
+}

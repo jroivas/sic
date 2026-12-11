@@ -1,0 +1,277 @@
+// Constant folding on the typed IR: sic-opt's ir/fold.rs. An instruction
+// whose operands are all constants becomes a constant of its own type, so
+// an integer result wraps at the right width; it replaces the value's every
+// use and the (pure) instruction goes. A Select with a constant condition, or
+// equal arms, is the arm it picks.
+//
+// Never folded: float results (a Float constant carries no width, so an f32
+// result would pass for an f64), float comparisons, a shift by the width or
+// more, a division that traps at run time, and an integer extension of a
+// value whose source width matters.
+module opt;
+
+import std;
+import ir;
+
+static i128 I64Max() { return (i128)0x7FFFFFFFFFFFFFFF; }
+
+// Bits set in the low `bits` of a u64.
+static u64 Mask(u32 bits)
+{
+    return bits >= 64 ? 0xFFFFFFFFFFFFFFFF : ((u64)1 << bits) - 1;
+}
+
+static u32 Clamp64(u32 bits)
+{
+    return bits < 1 ? 1 : bits > 64 ? 64 : bits;
+}
+
+static bool FoldBinop(ir::Module *m, u8 op, ir::Val l, ir::Val r, u32 ty, ir::Val *out)
+{
+    if (op >= ir::BIN_FADD && op <= ir::BIN_FREM) return false;
+    u32 bits = IntBits(m, ty);
+    bits = bits == 0 ? 64 : Clamp64(bits);
+    i128 a;
+    i128 b;
+    u64 ua;
+    u64 ub;
+    if (!AsInt(l, &a) || !AsInt(r, &b)) return false;
+    AsUint(l, &ua);
+    AsUint(r, &ub);
+    if ((op == ir::BIN_SHL || op == ir::BIN_ASHR || op == ir::BIN_LSHR) && ub >= bits) return false;
+    // Low 64 bits are all wrap_int keeps, and they are those of the u64 sums.
+    if (op == ir::BIN_ADD) *out = WrapInt(m, (i128)(ua + ub), ty);
+    else if (op == ir::BIN_SUB) *out = WrapInt(m, (i128)(ua - ub), ty);
+    else if (op == ir::BIN_MUL) *out = WrapInt(m, (i128)(ua * ub), ty);
+    else if (op == ir::BIN_AND) *out = WrapInt(m, (i128)(ua & ub), ty);
+    else if (op == ir::BIN_OR) *out = WrapInt(m, (i128)(ua | ub), ty);
+    else if (op == ir::BIN_XOR) *out = WrapInt(m, (i128)(ua ^ ub), ty);
+    else if (op == ir::BIN_SHL) *out = WrapInt(m, (i128)(ua << ub), ty);
+    else if (op == ir::BIN_SDIV) {
+        // INT_MIN / -1 traps at run time (on both back ends, as the hardware
+        // divide): not a value to fold to. (INT_MIN % -1 is 0 on both.)
+        u64 min = (u64)1 << (bits - 1);
+        if (b == 0 || (b == -1 && (ua & Mask(bits)) == min)) return false;
+        *out = WrapInt(m, a / b, ty);
+    } else if (op == ir::BIN_SREM) {
+        if (b == 0) return false;
+        *out = WrapInt(m, a % b, ty);
+    } else if (op == ir::BIN_UDIV) {
+        if (ub == 0) return false;
+        *out = WrapInt(m, (i128)(ua / ub), ty);
+    } else if (op == ir::BIN_UREM) {
+        if (ub == 0) return false;
+        *out = WrapInt(m, (i128)(ua % ub), ty);
+    } else if (op == ir::BIN_LSHR) {
+        *out = WrapInt(m, (i128)((ua & Mask(bits)) >> ub), ty);
+    } else if (op == ir::BIN_ASHR) {
+        *out = WrapInt(m, (i128)((i64)ua >> ub), ty);
+    } else {
+        return false;   // rotates
+    }
+    return true;
+}
+
+static u32 LeadingZeros(u64 x)
+{
+    u32 n = 0;
+    for (u64 bit = (u64)1 << 63; bit != 0 && (x & bit) == 0; bit >>= 1) n++;
+    return n;
+}
+
+static u32 TrailingZeros(u64 x)
+{
+    if (x == 0) return 64;
+    u32 n = 0;
+    while ((x & 1) == 0) {
+        x >>= 1;
+        n++;
+    }
+    return n;
+}
+
+static u32 CountOnes(u64 x)
+{
+    u32 n = 0;
+    while (x != 0) {
+        n += (u32)(x & 1);
+        x >>= 1;
+    }
+    return n;
+}
+
+static bool FoldUnop(ir::Module *m, u8 op, ir::Val v, u32 ty, ir::Val *out)
+{
+    i128 a;
+    u64 ua;
+    if (op == ir::UN_FNEG || !AsInt(v, &a)) return false;
+    AsUint(v, &ua);
+    if (op == ir::UN_NEG) *out = WrapInt(m, -a, ty);
+    else if (op == ir::UN_NOT) *out = WrapInt(m, ~a, ty);
+    else if (op == ir::UN_BOOLNOT) {
+        ir::Val c;
+        c.kind = ir::ValKind::Bool;
+        c.bits = a == 0 ? 1 : 0;
+        *out = c;
+    } else {
+        // Bit counts at the operand's width: clz and ctz of 0 are the width.
+        u32 bits = IntBits(m, ty);
+        bits = bits == 0 ? 64 : Clamp64(bits);
+        u64 x = ua & Mask(bits);
+        u32 n;
+        if (op == ir::UN_CLZ) n = x == 0 ? bits : LeadingZeros(x) - (64 - bits);
+        else if (op == ir::UN_CTZ) n = x == 0 ? bits : TrailingZeros(x);
+        else n = CountOnes(x);
+        *out = WrapInt(m, (i128)n, ty);
+    }
+    return true;
+}
+
+static bool FoldCmp(u8 op, ir::Val l, ir::Val r, ir::Val *out)
+{
+    if (op >= ir::CMP_FOEQ) return false;
+    i128 a;
+    i128 b;
+    u64 ua;
+    u64 ub;
+    if (!AsInt(l, &a) || !AsInt(r, &b)) return false;
+    AsUint(l, &ua);
+    AsUint(r, &ub);
+    bool t;
+    if (op == ir::CMP_IEQ) t = a == b;
+    else if (op == ir::CMP_INE) t = a != b;
+    else if (op == ir::CMP_ISLT) t = a < b;
+    else if (op == ir::CMP_ISLE) t = a <= b;
+    else if (op == ir::CMP_ISGT) t = a > b;
+    else if (op == ir::CMP_ISGE) t = a >= b;
+    else if (op == ir::CMP_IULT) t = ua < ub;
+    else if (op == ir::CMP_IULE) t = ua <= ub;
+    else if (op == ir::CMP_IUGT) t = ua > ub;
+    else t = ua >= ub;
+    ir::Val c;
+    c.kind = ir::ValKind::Bool;
+    c.bits = t ? 1 : 0;
+    *out = c;
+    return true;
+}
+
+// Float to int as Rust's `as` converts: toward zero, saturating, NaN 0.
+static i128 SatI32(f64 f)
+{
+    if (f != f) return 0;
+    if (f >= 2147483648.0) return 2147483647;
+    if (f <= -2147483649.0) return -2147483648;
+    return (i128)(i32)f;
+}
+
+static i128 SatI64(f64 f)
+{
+    if (f != f) return 0;
+    if (f >= 9223372036854775808.0) return I64Max();
+    if (f < -9223372036854775808.0) return -I64Max() - 1;
+    return (i128)(i64)f;
+}
+
+static i128 SatU64(f64 f)
+{
+    if (f != f || f <= -1.0) return 0;
+    if (f >= 18446744073709551616.0) return (i128)0xFFFFFFFFFFFFFFFF;
+    return (i128)(u64)f;
+}
+
+static bool FoldCast(ir::Module *m, u8 op, ir::Val v, u32 to, ir::Val *out)
+{
+    i128 x;
+    bool is_int = AsInt(v, &x);
+    if (op == ir::CAST_TRUNC || op == ir::CAST_BOOLTOINT) {
+        // The low bits, whatever the source width; a bool is 0 or 1.
+        if (!is_int) return false;
+        *out = WrapInt(m, x, to);
+        return true;
+    }
+    if (op == ir::CAST_FPTOSI || op == ir::CAST_FPTOUI) {
+        // As the back ends convert at run time: saturating at 32 bits for a
+        // narrower result (then truncated), an unsigned 32-bit one through
+        // 64 bits, a 64-bit one at its own width (unsigned: a negative value
+        // as signed).
+        f64 f;
+        u32 bits = IntBits(m, to);
+        if (!AsFloat(v, &f) || bits == 0) return false;
+        i128 r;
+        if (bits < 32) r = SatI32(f);
+        else if (bits == 32) r = op == ir::CAST_FPTOSI ? SatI32(f) : SatI64(f);
+        else if (op == ir::CAST_FPTOSI) r = SatI64(f);
+        else r = f < 0.0 ? SatI64(f) : SatU64(f);
+        *out = WrapInt(m, r, to);
+        return true;
+    }
+    ir::TypeKind tk = m->types[to].kind;
+    // A same-size integer BitCast of a non-negative constant keeps its value.
+    if (op == ir::CAST_BITCAST && (tk == ir::TypeKind::Int || tk == ir::TypeKind::Bool) && is_int && x >= 0) {
+        *out = WrapInt(m, x, to);
+        return true;
+    }
+    // SExt and ZExt of a small non-negative constant: its high bit is clear
+    // at any source width from 8 bits up. Not a Bool (sign-extending true is
+    // -1), and not a UInt under SExt.
+    bool small_int = v.kind == ir::ValKind::Int && (i64)v.bits >= 0 && (i64)v.bits <= 127;
+    if (op == ir::CAST_SEXT && small_int) {
+        *out = WrapInt(m, x, to);
+        return true;
+    }
+    if (op == ir::CAST_ZEXT && (small_int || (v.kind == ir::ValKind::UInt && v.bits <= 127))) {
+        *out = WrapInt(m, x, to);
+        return true;
+    }
+    return false;
+}
+
+// What `in` folds to, if its operands are constants.
+static bool FoldInstr(ir::Module *m, ir::Instr in, ir::Val *out)
+{
+    if (in.op == ir::Op::BinOp) return FoldBinop(m, in.sub, in.a, in.b, in.ty, out);
+    if (in.op == ir::Op::UnaryOp) return FoldUnop(m, in.sub, in.a, in.ty, out);
+    if (in.op == ir::Op::Cmp) return FoldCmp(in.sub, in.a, in.b, out);
+    if (in.op == ir::Op::Cast) return FoldCast(m, in.sub, in.a, in.ty, out);
+    return false;
+}
+
+private bool IrFold(ir::Module *m)
+{
+    bool changed = false;
+    for (usize fi = 0; fi < m->functions.size; fi++) {
+        ir::Function f = m->functions[fi];
+        Repl r = NewRepl(&f);
+        for (usize b = 0; b < f.blocks.size; b++) {
+            list<ir::Instr> instrs = f.blocks[b].instrs;
+            for (usize i = 0; i < instrs.size; i++) {
+                ir::Instr in = instrs[i];
+                ir::Val c;
+                if (FoldInstr(m, in, &c)) {
+                    SetRepl(&f, &r, in.dest, c);
+                } else if (in.op == ir::Op::Select) {
+                    // A constant condition picks an arm, which need not be a
+                    // constant (SIC's `x % 2` ÷0 guard `select(2 == 0, 0,
+                    // srem)` is the srem); so do equal arms.
+                    i128 k;
+                    bool pick = false;
+                    ir::Val v;
+                    if (AsInt(in.a, &k)) {
+                        v = k != 0 ? in.b : in.c;
+                        pick = true;
+                    } else if (ValEq(m, in.b, in.c)) {
+                        v = in.b;
+                        pick = true;
+                    }
+                    if (pick && !(v.kind == ir::ValKind::Local && v.id == in.dest)) SetRepl(&f, &r, in.dest, v);
+                }
+            }
+        }
+        if (r.some) {
+            ApplyRepl(&f, &r);
+            PruneDefs(&f, &r);
+            changed = true;
+        }
+    }
+    return changed;
+}

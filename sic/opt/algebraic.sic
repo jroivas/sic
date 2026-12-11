@@ -1,0 +1,383 @@
+// Algebraic simplification and strength reduction on the typed IR: sic-opt's
+// ir/algebraic.rs.
+//  - Identities: the result is an operand or a constant (x+0 → x, x*0 → 0,
+//    x|-1 → -1, x<<0 → x, ...), replacing the value, whose definition goes.
+//  - Strength reduction, in place, at the same width: x * 2^k → x << k,
+//    unsigned x / 2^k → x >> k, x % 2^k → x & (2^k-1). A signed division or
+//    remainder by 2^k rounds otherwise, so only two patterns of it are:
+//    srem_zero_test and exact_div_select below.
+module opt;
+
+import std;
+import ir;
+
+static bool IsIntType(ir::Module *m, u32 ty)
+{
+    ir::TypeKind k = m->types[ty].kind;
+    return k == ir::TypeKind::Int || k == ir::TypeKind::Bool;
+}
+
+static bool IsFloatConst(ir::Val v, f64 want)
+{
+    f64 x;
+    return AsFloat(v, &x) && x == want;
+}
+
+// Whether `v` is all ones at `ty`'s width.
+static bool IsAllOnes(ir::Module *m, ir::Val v, u32 ty)
+{
+    i128 x;
+    u32 bits = IntBits(m, ty);
+    if (!AsInt(v, &x) || bits == 0) return false;
+    if (bits > 64) bits = 64;
+    u64 mask = bits == 64 ? 0xFFFFFFFFFFFFFFFF : ((u64)1 << bits) - 1;
+    return ((u64)x & mask) == mask;
+}
+
+// k when `v` is the constant 2^k (k >= 1) within `ty`'s width.
+static bool Pow2Exp(ir::Module *m, ir::Val v, u32 ty, u32 *k)
+{
+    u64 c;
+    u32 bits = IntBits(m, ty);
+    if (!AsUint(v, &c) || bits == 0) return false;
+    if (bits > 64) bits = 64;
+    if (c < 2 || (c & (c - 1)) != 0) return false;
+    u32 n = 0;
+    while ((c & 1) == 0) {
+        c >>= 1;
+        n++;
+    }
+    if (n >= bits) return false;
+    *k = n;
+    return true;
+}
+
+// What `lhs op rhs` is, when an identity says.
+static bool Identity(ir::Module *m, u8 op, ir::Val lhs, ir::Val rhs, u32 ty, ir::Val *out)
+{
+    bool lz = IsIntConst(lhs, 0);
+    bool rz = IsIntConst(rhs, 0);
+    if (op == ir::BIN_ADD && rz) *out = lhs;
+    else if (op == ir::BIN_ADD && lz) *out = rhs;
+    else if (op == ir::BIN_SUB && rz) *out = lhs;
+    else if (op == ir::BIN_MUL && (rz || lz)) *out = WrapInt(m, 0, ty);
+    else if (op == ir::BIN_MUL && IsIntConst(rhs, 1)) *out = lhs;
+    else if (op == ir::BIN_MUL && IsIntConst(lhs, 1)) *out = rhs;
+    else if ((op == ir::BIN_SDIV || op == ir::BIN_UDIV) && IsIntConst(rhs, 1)) *out = lhs;
+    else if (op == ir::BIN_AND && (rz || lz)) *out = WrapInt(m, 0, ty);
+    else if (op == ir::BIN_AND && IsAllOnes(m, rhs, ty)) *out = lhs;
+    else if (op == ir::BIN_AND && IsAllOnes(m, lhs, ty)) *out = rhs;
+    else if (op == ir::BIN_OR && rz) *out = lhs;
+    else if (op == ir::BIN_OR && lz) *out = rhs;
+    else if (op == ir::BIN_OR && (IsAllOnes(m, rhs, ty) || IsAllOnes(m, lhs, ty))) *out = WrapInt(m, -1, ty);
+    else if (op == ir::BIN_XOR && rz) *out = lhs;
+    else if (op == ir::BIN_XOR && lz) *out = rhs;
+    else if ((op == ir::BIN_SHL || op == ir::BIN_ASHR || op == ir::BIN_LSHR) && rz) *out = lhs;
+    // Float identities; never x*0.0, wrong for NaN, infinities and -0.0.
+    else if (op == ir::BIN_FADD && IsFloatConst(rhs, 0.0)) *out = lhs;
+    else if (op == ir::BIN_FADD && IsFloatConst(lhs, 0.0)) *out = rhs;
+    else if (op == ir::BIN_FSUB && IsFloatConst(rhs, 0.0)) *out = lhs;
+    else if (op == ir::BIN_FMUL && IsFloatConst(rhs, 1.0)) *out = lhs;
+    else if (op == ir::BIN_FMUL && IsFloatConst(lhs, 1.0)) *out = rhs;
+    else if (op == ir::BIN_FDIV && IsFloatConst(rhs, 1.0)) *out = lhs;
+    else return false;
+    return true;
+}
+
+// x * 2^k → x << k, unsigned x / 2^k → x >> k, unsigned x % 2^k → x & (2^k-1).
+static bool StrengthReduce(ir::Module *m, list<ir::Instr> *instrs, usize i)
+{
+    ir::Instr in = (*instrs)[i];
+    if (in.op != ir::Op::BinOp || !IsIntType(m, in.ty)) return false;
+    u32 k;
+    if (in.sub == ir::BIN_MUL) {
+        if (Pow2Exp(m, in.b, in.ty, &k)) {
+            (*instrs)[i].sub = ir::BIN_SHL;
+            (*instrs)[i].b = IntConst((i64)k);
+            return true;
+        }
+        if (Pow2Exp(m, in.a, in.ty, &k)) {
+            (*instrs)[i].a = in.b;
+            (*instrs)[i].sub = ir::BIN_SHL;
+            (*instrs)[i].b = IntConst((i64)k);
+            return true;
+        }
+    } else if (in.sub == ir::BIN_UDIV && Pow2Exp(m, in.b, in.ty, &k)) {
+        (*instrs)[i].sub = ir::BIN_LSHR;
+        (*instrs)[i].b = IntConst((i64)k);
+        return true;
+    } else if (in.sub == ir::BIN_UREM && Pow2Exp(m, in.b, in.ty, &k)) {
+        (*instrs)[i].sub = ir::BIN_AND;
+        (*instrs)[i].b = WrapInt(m, ((i128)1 << k) - 1, in.ty);
+        return true;
+    }
+    return false;
+}
+
+static void CountUse(ir::Function *f, list<u32> *uses, ir::Val v)
+{
+    if (v.kind != ir::ValKind::Local) return;
+    u32 i = ir::ValIndex(f, v.id);
+    if (i != ir::NO_INDEX) (*uses)[i] += 1;
+}
+
+// How often each value is used, by ir::ValIndex: instructions' operands and
+// terminators', each occurrence once.
+static list<u32> CountUses(ir::Function *f)
+{
+    list<u32> uses;
+    u32 n = ir::ValCount(f);
+    for (u32 i = 0; i < n; i++) uses.add(0);
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            CountUse(f, &uses, in.a);
+            CountUse(f, &uses, in.b);
+            CountUse(f, &uses, in.c);
+            for (u32 j = 0; j < in.args.count; j++) CountUse(f, &uses, f->operands[in.args.first + j]);
+            if (in.op == ir::Op::InlineAsm) {
+                ir::Asm a = f->asms[(u32)in.imm];
+                for (u32 j = 0; j < a.outputs.count; j++) CountUse(f, &uses, f->asm_operands[a.outputs.first + j].v);
+                for (u32 j = 0; j < a.args.count; j++) CountUse(f, &uses, f->asm_operands[a.args.first + j].v);
+            }
+        }
+        CountUse(f, &uses, ir::TermOperand(f->blocks[b].term));
+    }
+    return uses;
+}
+
+// x % 2^k (signed) whose every use is `== 0` or `!= 0` becomes x & (2^k-1):
+// a signed remainder by a power of two is zero exactly when those low bits
+// are, whatever the sign (-6 % 4 == -2, -6 & 3 == 2: both non-zero).
+static bool SremZeroTest(ir::Module *m, ir::Function *f)
+{
+    list<u32> uses = CountUses(f);
+    list<u32> zero_tests;
+    for (usize i = 0; i < uses.size; i++) zero_tests.add(0);
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op != ir::Op::Cmp || (in.sub != ir::CMP_IEQ && in.sub != ir::CMP_INE)) continue;
+            if (in.a.kind == ir::ValKind::Local && IsIntConst(in.b, 0)) CountUse(f, &zero_tests, in.a);
+            if (in.b.kind == ir::ValKind::Local && IsIntConst(in.a, 0)) CountUse(f, &zero_tests, in.b);
+        }
+    }
+    bool changed = false;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op != ir::Op::BinOp || in.sub != ir::BIN_SREM || !IsIntType(m, in.ty)) continue;
+            u32 x = ir::ValIndex(f, in.dest);
+            if (x == ir::NO_INDEX || zero_tests[x] == 0 || zero_tests[x] != uses[x]) continue;
+            u32 k;
+            if (Pow2Exp(m, in.b, in.ty, &k)) {
+                instrs[i].sub = ir::BIN_AND;
+                instrs[i].b = WrapInt(m, ((i128)1 << k) - 1, in.ty);
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+// What exact_div_select knows about a function's values, by ir::ValIndex.
+private struct DivFacts {
+    list<ir::Instr> defs;
+    list<bool> has_def;
+    // A Load's key: loads of one slot in one block with no store or call
+    // between them read the same value (the IR loads a variable at each use).
+    list<bool> has_key;
+    list<ir::Val> key_ptr;
+    list<u32> key_block;
+    list<u32> key_epoch;
+};
+
+static bool Def(ir::Function *f, DivFacts *d, ir::Val v, ir::Instr *out)
+{
+    if (v.kind != ir::ValKind::Local) return false;
+    u32 i = ir::ValIndex(f, v.id);
+    if (i == ir::NO_INDEX || !d->has_def[i]) return false;
+    *out = d->defs[i];
+    return true;
+}
+
+static bool Same(ir::Module *m, ir::Function *f, DivFacts *d, ir::Val a, ir::Val b)
+{
+    if (ValEq(m, a, b)) return true;
+    if (a.kind != ir::ValKind::Local || b.kind != ir::ValKind::Local) return false;
+    u32 x = ir::ValIndex(f, a.id);
+    u32 y = ir::ValIndex(f, b.id);
+    if (x == ir::NO_INDEX || y == ir::NO_INDEX || !d->has_key[x] || !d->has_key[y]) return false;
+    return ValEq(m, d->key_ptr[x], d->key_ptr[y]) && d->key_block[x] == d->key_block[y]
+        && d->key_epoch[x] == d->key_epoch[y];
+}
+
+// `c` with `!= 0` and zext wrappers taken off.
+static ir::Val Peel(ir::Function *f, DivFacts *d, ir::Val v)
+{
+    for (u32 n = 0; n < 8; n++) {
+        ir::Instr in;
+        if (!Def(f, d, v, &in)) break;
+        if (in.op == ir::Op::Cmp && in.sub == ir::CMP_INE && IsIntConst(in.b, 0)) v = in.a;
+        else if (in.op == ir::Op::Cast && in.sub == ir::CAST_ZEXT) v = in.a;
+        else break;
+    }
+    return v;
+}
+
+static u32 TrailingZeros128(i128 v)
+{
+    u32 n = 0;
+    while (n < 128 && (v & 1) == 0) {
+        v >>= 1;
+        n++;
+    }
+    return n;
+}
+
+// x and k when `c` is `(x & (2^k-1)) == 0` or `x % 2^k == 0`.
+static bool MultipleOf(ir::Module *m, ir::Function *f, DivFacts *d, ir::Val c, ir::Val *x, u32 *k)
+{
+    ir::Instr cmp;
+    if (!Def(f, d, Peel(f, d, c), &cmp)) return false;
+    if (cmp.op != ir::Op::Cmp || cmp.sub != ir::CMP_IEQ) return false;
+    ir::Val r;
+    if (IsIntConst(cmp.b, 0)) r = cmp.a;
+    else if (IsIntConst(cmp.a, 0)) r = cmp.b;
+    else return false;
+    ir::Instr op;
+    if (!Def(f, d, r, &op) || op.op != ir::Op::BinOp) return false;
+    if (op.sub == ir::BIN_AND) {
+        i128 mask;
+        if (!AsInt(op.b, &mask)) return false;
+        if (mask <= 0 || ((mask + 1) & mask) != 0) return false;
+        *x = op.a;
+        *k = TrailingZeros128(mask + 1);
+        return true;
+    }
+    if (op.sub == ir::BIN_SREM && Pow2Exp(m, op.b, cmp.ty, k)) {
+        *x = op.a;
+        return true;
+    }
+    return false;
+}
+
+// select(x % 2^k == 0, x / 2^k, other), signed: the division is only chosen
+// when x is a multiple of 2^k, and then it is exact, an arithmetic shift
+// (collatz's `n % 2 == 0 ? n / 2 : 3*n + 1`). The SDiv must have no other
+// use, its value then being irrelevant whenever the select doesn't pick it.
+static bool ExactDivSelect(ir::Module *m, ir::Function *f)
+{
+    DivFacts d;
+    ir::Instr none;
+    ir::Val nov;
+    u32 n = ir::ValCount(f);
+    for (u32 i = 0; i < n; i++) {
+        d.defs.add(none);
+        d.has_def.add(false);
+        d.has_key.add(false);
+        d.key_ptr.add(nov);
+        d.key_block.add(0);
+        d.key_epoch.add(0);
+    }
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        u32 epoch = 0;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            ir::Op o = in.op;
+            if (o == ir::Op::Load) {
+                u32 x = ir::ValIndex(f, in.dest);
+                if (x != ir::NO_INDEX) {
+                    d.has_key[x] = true;
+                    d.key_ptr[x] = in.a;
+                    d.key_block[x] = (u32)b;
+                    d.key_epoch[x] = epoch;
+                }
+            } else if (!(o == ir::Op::BinOp || o == ir::Op::UnaryOp || o == ir::Op::Cmp || o == ir::Op::Cast
+                         || o == ir::Op::Select || o == ir::Op::GetElemPtr || o == ir::Op::Alloca
+                         || o == ir::Op::SrcLine || o == ir::Op::DbgVar)) {
+                // Anything else may write memory.
+                epoch++;
+            }
+            if (ir::HasDest(in)) {
+                u32 x = ir::ValIndex(f, in.dest);
+                if (x != ir::NO_INDEX) {
+                    d.defs[x] = in;
+                    d.has_def[x] = true;
+                }
+            }
+        }
+    }
+    list<u32> uses = CountUses(f);
+    // The SDivs to make shifts: by ir::ValIndex, k + 1 (0: none).
+    list<u32> shift;
+    for (u32 i = 0; i < n; i++) shift.add(0);
+    bool found = false;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr sel = instrs[i];
+            if (sel.op != ir::Op::Select || sel.b.kind != ir::ValKind::Local) continue;
+            ir::Instr div;
+            if (!Def(f, &d, sel.b, &div) || div.op != ir::Op::BinOp || div.sub != ir::BIN_SDIV) continue;
+            u32 t = ir::ValIndex(f, sel.b.id);
+            if (uses[t] != 1) continue;
+            u32 k;
+            if (!Pow2Exp(m, div.b, div.ty, &k)) continue;
+            ir::Val cx;
+            u32 ck;
+            if (MultipleOf(m, f, &d, sel.a, &cx, &ck) && Same(m, f, &d, cx, div.a) && ck == k) {
+                shift[t] = k + 1;
+                found = true;
+            }
+        }
+    }
+    if (!found) return false;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op != ir::Op::BinOp) continue;
+            u32 x = ir::ValIndex(f, in.dest);
+            if (x == ir::NO_INDEX || shift[x] == 0) continue;
+            instrs[i].sub = ir::BIN_ASHR;
+            instrs[i].b = IntConst((i64)(shift[x] - 1));
+        }
+    }
+    return true;
+}
+
+private bool Algebraic(ir::Module *m)
+{
+    bool changed = false;
+    for (usize fi = 0; fi < m->functions.size; fi++) {
+        ir::Function f = m->functions[fi];
+        for (usize b = 0; b < f.blocks.size; b++) {
+            list<ir::Instr> instrs = f.blocks[b].instrs;
+            for (usize i = 0; i < instrs.size; i++)
+                if (StrengthReduce(m, &instrs, i)) changed = true;
+        }
+        if (SremZeroTest(m, &f)) changed = true;
+        if (ExactDivSelect(m, &f)) changed = true;
+        Repl r = NewRepl(&f);
+        for (usize b = 0; b < f.blocks.size; b++) {
+            list<ir::Instr> instrs = f.blocks[b].instrs;
+            for (usize i = 0; i < instrs.size; i++) {
+                ir::Instr in = instrs[i];
+                ir::Val v;
+                if (in.op == ir::Op::BinOp && Identity(m, in.sub, in.a, in.b, in.ty, &v))
+                    SetRepl(&f, &r, in.dest, v);
+            }
+        }
+        if (r.some) {
+            ApplyRepl(&f, &r);
+            PruneDefs(&f, &r);
+            changed = true;
+        }
+    }
+    return changed;
+}
