@@ -132,7 +132,9 @@ SQLite) without touching CFLAGS.
   - **`+parser` / `-lexer`:** the default set, plus or minus a stage. Items can
     be mixed: `-lexer,+parser`.
   - **`all` / `none`:** every built stage, or none (pure Rust; franken then
-    behaves exactly like siccomp/'s sic).
+    behaves exactly like siccomp/'s sic). `+all` and `-all` are the same, and
+    mix with the other `+`/`-` items: `+all,-llvm` is every built stage but
+    `llvm`.
 - **No silent fallback:** a name that is unknown, or names a stage that wasn't
   built into this franken, is an error (exit 2). Otherwise a test run could
   quietly be testing Rust.

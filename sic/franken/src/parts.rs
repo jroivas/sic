@@ -27,7 +27,8 @@ fn names() -> String { PARTS.iter().map(|p| p.name).collect::<Vec<_>>().join(", 
 /// The stages that run in SIC for `SIC_PARTS` (`None`: not set).
 ///
 /// A comma-separated list: a name adds that stage, `-name` takes it out, `+name`
-/// adds it too; `all` is every built stage, `none` no stage. A list whose items
+/// adds it too; `all` or `+all` is every built stage, `none` or `-all` no stage
+/// (`+all,-llvm`: every built stage but `llvm`). A list whose items
 /// all start with `+` or `-` changes the default set; any other starts from
 /// nothing. A name that is not a stage is an error, and so is asking for a stage
 /// that is not built: a run must not test the Rust stage thinking it is the SIC one.
@@ -39,8 +40,8 @@ pub fn active(spec: Option<&str>) -> Result<Vec<&'static str>, String> {
     let mut set = if relative { defaults } else { Vec::new() };
     for item in items {
         match item {
-            "all" => set = PARTS.iter().filter(|p| p.built).map(|p| p.name).collect(),
-            "none" => set.clear(),
+            "all" | "+all" => set = PARTS.iter().filter(|p| p.built).map(|p| p.name).collect(),
+            "none" | "-all" => set.clear(),
             _ => {
                 let (add, name) = match item.strip_prefix('-') {
                     Some(n) => (false, n),
