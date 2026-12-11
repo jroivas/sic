@@ -6,45 +6,6 @@ module llvm;
 import std;
 import ir;
 
-// Instr.sub: the operators, in sir.md's tag order.
-static const u8 BIN_ADD = 0;
-static const u8 BIN_SUB = 1;
-static const u8 BIN_MUL = 2;
-static const u8 BIN_SDIV = 3;
-static const u8 BIN_UDIV = 4;
-static const u8 BIN_SREM = 5;
-static const u8 BIN_UREM = 6;
-static const u8 BIN_FADD = 7;
-static const u8 BIN_FSUB = 8;
-static const u8 BIN_FMUL = 9;
-static const u8 BIN_FDIV = 10;
-static const u8 BIN_FREM = 11;
-static const u8 BIN_AND = 12;
-static const u8 BIN_OR = 13;
-static const u8 BIN_XOR = 14;
-static const u8 BIN_SHL = 15;
-static const u8 BIN_ASHR = 16;
-static const u8 BIN_LSHR = 17;
-static const u8 BIN_ROTL = 18;
-
-static const u8 UN_NEG = 0;
-static const u8 UN_FNEG = 1;
-static const u8 UN_NOT = 2;
-static const u8 UN_BOOLNOT = 3;
-static const u8 UN_CLZ = 4;
-static const u8 UN_CTZ = 5;
-
-static const u8 CAST_SEXT = 0;
-static const u8 CAST_ZEXT = 1;
-static const u8 CAST_TRUNC = 2;
-static const u8 CAST_SITOFP = 6;
-static const u8 CAST_UITOFP = 7;
-static const u8 CAST_FPTOSI = 8;
-static const u8 CAST_FPTOUI = 9;
-static const u8 CAST_FPEXT = 10;
-static const u8 CAST_FPTRUNC = 11;
-static const u8 CAST_BOOLTOINT = 12;
-
 // A type's kind and width, as inkwell's matches see them.
 static LLVMTypeKind KindOf(LLVMTypeRef t) { return LLVMGetTypeKind(t); }
 
@@ -610,17 +571,17 @@ private struct Fx {
             LLVMTypeRef t = cx->value_type(in.ty);
             LLVMValueRef v = self->typed(in.a, t);
             LLVMValueRef r = NULL;
-            if (in.sub == UN_NEG) r = LLVMBuildNeg(b, self->as_int(v), "");
-            else if (in.sub == UN_FNEG) r = LLVMBuildFNeg(b, v, "");
-            else if (in.sub == UN_NOT) r = LLVMBuildNot(b, self->as_int(v), "");
-            else if (in.sub == UN_BOOLNOT) {
+            if (in.sub == ir::UN_NEG) r = LLVMBuildNeg(b, self->as_int(v), "");
+            else if (in.sub == ir::UN_FNEG) r = LLVMBuildFNeg(b, v, "");
+            else if (in.sub == ir::UN_NOT) r = LLVMBuildNot(b, self->as_int(v), "");
+            else if (in.sub == ir::UN_BOOLNOT) {
                 LLVMValueRef i = self->as_int(v);
                 r = self->bool_i8(LLVMBuildICmp(b, LLVMIntPredicate::LLVMIntEQ, i, LLVMConstNull(LLVMTypeOf(i)), ""));
-            } else if (in.sub == UN_CLZ || in.sub == UN_CTZ) {
+            } else if (in.sub == ir::UN_CLZ || in.sub == ir::UN_CTZ) {
                 LLVMValueRef i = self->as_int(v);
                 LLVMTypeRef tys[1] = { LLVMTypeOf(i) };
                 LLVMValueRef args[2] = { i, LLVMConstNull(LLVMInt1TypeInContext(cx->ctx)) };
-                r = self->call_intrinsic(in.sub == UN_CLZ ? "llvm.ctlz" : "llvm.cttz", tys, 1, args, 2);
+                r = self->call_intrinsic(in.sub == ir::UN_CLZ ? "llvm.ctlz" : "llvm.cttz", tys, 1, args, 2);
             } else {
                 LLVMValueRef i = self->as_int(v);
                 LLVMTypeRef tys[1] = { LLVMTypeOf(i) };
@@ -633,8 +594,8 @@ private struct Fx {
         if (op == ir::Op::Cast) {
             LLVMTypeRef dst = cx->value_type(in.ty);
             LLVMTypeRef hint = dst;
-            if (in.sub == CAST_SITOFP || in.sub == CAST_UITOFP) hint = LLVMInt64TypeInContext(cx->ctx);
-            else if (in.sub == CAST_FPTOSI || in.sub == CAST_FPTOUI || in.sub == CAST_FPEXT || in.sub == CAST_FPTRUNC)
+            if (in.sub == ir::CAST_SITOFP || in.sub == ir::CAST_UITOFP) hint = LLVMInt64TypeInContext(cx->ctx);
+            else if (in.sub == ir::CAST_FPTOSI || in.sub == ir::CAST_FPTOUI || in.sub == ir::CAST_FPEXT || in.sub == ir::CAST_FPTRUNC)
                 hint = LLVMDoubleTypeInContext(cx->ctx);
             self->set(in.dest, self->cast(self->val(in.a, hint), in.sub, dst));
             return;
@@ -861,7 +822,7 @@ private struct Fx {
         if (IsPtrT(t)) {
             LLVMValueRef l = self->typed(lhs, t);
             LLVMTypeRef i64t = LLVMInt64TypeInContext(self->cx->ctx);
-            if (op == BIN_ADD) return self->gep(l, self->typed(rhs, i64t));
+            if (op == ir::BIN_ADD) return self->gep(l, self->typed(rhs, i64t));
             LLVMValueRef li = self->as_int(l);
             LLVMValueRef v = self->binop_values(op, li, self->typed(rhs, i64t), i64t);
             return self->coerce(v, t);
@@ -878,7 +839,7 @@ private struct Fx {
     {
         LLVMBuilderRef b = self->b();
         LLVMTypeRef t = LLVMTypeOf(y);
-        bool is_signed = op == BIN_SDIV || op == BIN_SREM;
+        bool is_signed = op == ir::BIN_SDIV || op == ir::BIN_SREM;
         if (LLVMIsAConstantInt(y) != NULL) {
             i64 c = LLVMConstIntGetSExtValue(y);
             if (c != 0 && !(is_signed && c == -1)) return y;
@@ -891,7 +852,7 @@ private struct Fx {
             LLVMValueRef a = LLVMBuildICmp(b, LLVMIntPredicate::LLVMIntEQ, x, min, "");
             LLVMValueRef c = LLVMBuildICmp(b, LLVMIntPredicate::LLVMIntEQ, y, LLVMConstAllOnes(t), "");
             LLVMValueRef ovf = LLVMBuildAnd(b, a, c, "");
-            if (op == BIN_SDIV) trap = LLVMBuildOr(b, trap, ovf, "");
+            if (op == ir::BIN_SDIV) trap = LLVMBuildOr(b, trap, ovf, "");
             else y = LLVMBuildSelect(b, ovf, LLVMConstInt(t, 1, 0), y, "");
         }
         LLVMBasicBlockRef fault = LLVMAppendBasicBlockInContext(self->cx->ctx, self->lf, "div.fault");
@@ -911,42 +872,42 @@ private struct Fx {
         LLVMTypeRef lt = LLVMTypeOf(l);
         LLVMTypeRef rt = LLVMTypeOf(r);
         if (IsIntT(lt) && IsIntT(rt)) {
-            if (op == BIN_ADD) return LLVMBuildAdd(b, l, r, "");
-            if (op == BIN_SUB) return LLVMBuildSub(b, l, r, "");
-            if (op == BIN_MUL) return LLVMBuildMul(b, l, r, "");
-            if (op == BIN_SDIV || op == BIN_UDIV || op == BIN_SREM || op == BIN_UREM) {
+            if (op == ir::BIN_ADD) return LLVMBuildAdd(b, l, r, "");
+            if (op == ir::BIN_SUB) return LLVMBuildSub(b, l, r, "");
+            if (op == ir::BIN_MUL) return LLVMBuildMul(b, l, r, "");
+            if (op == ir::BIN_SDIV || op == ir::BIN_UDIV || op == ir::BIN_SREM || op == ir::BIN_UREM) {
                 LLVMValueRef y = self->divisor(op, l, r);
-                if (op == BIN_SDIV) return LLVMBuildSDiv(b, l, y, "");
-                if (op == BIN_UDIV) return LLVMBuildUDiv(b, l, y, "");
-                if (op == BIN_SREM) return LLVMBuildSRem(b, l, y, "");
+                if (op == ir::BIN_SDIV) return LLVMBuildSDiv(b, l, y, "");
+                if (op == ir::BIN_UDIV) return LLVMBuildUDiv(b, l, y, "");
+                if (op == ir::BIN_SREM) return LLVMBuildSRem(b, l, y, "");
                 return LLVMBuildURem(b, l, y, "");
             }
-            if (op == BIN_AND) return LLVMBuildAnd(b, l, r, "");
-            if (op == BIN_OR) return LLVMBuildOr(b, l, r, "");
-            if (op == BIN_XOR) return LLVMBuildXor(b, l, r, "");
-            if (op == BIN_SHL || op == BIN_ASHR || op == BIN_LSHR) {
+            if (op == ir::BIN_AND) return LLVMBuildAnd(b, l, r, "");
+            if (op == ir::BIN_OR) return LLVMBuildOr(b, l, r, "");
+            if (op == ir::BIN_XOR) return LLVMBuildXor(b, l, r, "");
+            if (op == ir::BIN_SHL || op == ir::BIN_ASHR || op == ir::BIN_LSHR) {
                 // A shift count is taken modulo the width: at or over it, LLVM
                 // has no defined result, and C code that does it expects x86's.
                 u64 w = LLVMGetIntTypeWidth(lt);
                 LLVMValueRef n = LLVMBuildAnd(b, r, LLVMConstInt(lt, w - 1, 0), "");
-                if (op == BIN_SHL) return LLVMBuildShl(b, l, n, "");
-                if (op == BIN_ASHR) return LLVMBuildAShr(b, l, n, "");
+                if (op == ir::BIN_SHL) return LLVMBuildShl(b, l, n, "");
+                if (op == ir::BIN_ASHR) return LLVMBuildAShr(b, l, n, "");
                 return LLVMBuildLShr(b, l, n, "");
             }
-            if (op == BIN_ROTL || op == BIN_ROTL + 1) {
+            if (op == ir::BIN_ROTL || op == ir::BIN_ROTL + 1) {
                 LLVMTypeRef tys[1] = { t };
                 LLVMValueRef args[3] = { l, l, r };
-                return self->call_intrinsic(op == BIN_ROTL ? "llvm.fshl" : "llvm.fshr", tys, 1, args, 3);
+                return self->call_intrinsic(op == ir::BIN_ROTL ? "llvm.fshl" : "llvm.fshr", tys, 1, args, 3);
             }
             self->fail(std::Fmt("operator {} on integers", op));
             return l;
         }
         if (IsFloatT(lt) && IsFloatT(rt)) {
-            if (op == BIN_FADD) return LLVMBuildFAdd(b, l, r, "");
-            if (op == BIN_FSUB) return LLVMBuildFSub(b, l, r, "");
-            if (op == BIN_FMUL) return LLVMBuildFMul(b, l, r, "");
-            if (op == BIN_FDIV) return LLVMBuildFDiv(b, l, r, "");
-            if (op == BIN_FREM) {
+            if (op == ir::BIN_FADD) return LLVMBuildFAdd(b, l, r, "");
+            if (op == ir::BIN_FSUB) return LLVMBuildFSub(b, l, r, "");
+            if (op == ir::BIN_FMUL) return LLVMBuildFMul(b, l, r, "");
+            if (op == ir::BIN_FDIV) return LLVMBuildFDiv(b, l, r, "");
+            if (op == ir::BIN_FREM) {
                 // As the Cranelift back end: a - trunc(a / b) * b, no libm.
                 LLVMValueRef q = LLVMBuildFDiv(b, l, r, "");
                 LLVMTypeRef tys[1] = { t };
@@ -960,16 +921,16 @@ private struct Fx {
         }
         if (IsVecT(lt) && IsVecT(rt)) {
             if (IsIntT(LLVMGetElementType(lt))) {
-                if (op == BIN_ADD) return LLVMBuildAdd(b, l, r, "");
-                if (op == BIN_SUB) return LLVMBuildSub(b, l, r, "");
-                if (op == BIN_MUL) return LLVMBuildMul(b, l, r, "");
-                if (op == BIN_AND) return LLVMBuildAnd(b, l, r, "");
-                if (op == BIN_OR) return LLVMBuildOr(b, l, r, "");
-                if (op == BIN_XOR) return LLVMBuildXor(b, l, r, "");
+                if (op == ir::BIN_ADD) return LLVMBuildAdd(b, l, r, "");
+                if (op == ir::BIN_SUB) return LLVMBuildSub(b, l, r, "");
+                if (op == ir::BIN_MUL) return LLVMBuildMul(b, l, r, "");
+                if (op == ir::BIN_AND) return LLVMBuildAnd(b, l, r, "");
+                if (op == ir::BIN_OR) return LLVMBuildOr(b, l, r, "");
+                if (op == ir::BIN_XOR) return LLVMBuildXor(b, l, r, "");
                 self->fail(std::Fmt("operator {} on vectors", op));
                 return l;
             }
-            if (op == BIN_AND || op == BIN_OR || op == BIN_XOR) {
+            if (op == ir::BIN_AND || op == ir::BIN_OR || op == ir::BIN_XOR) {
                 // Bitwise on float lanes: the same bits as integers.
                 u32 lanes = LLVMGetVectorSize(lt);
                 LLVMTypeRef it = LLVMVectorType(self->cx->int_type(SizeBits(t) / lanes), lanes);
@@ -977,10 +938,10 @@ private struct Fx {
                 LLVMValueRef q = LLVMBuildBitCast(b, r, it, "");
                 return LLVMBuildBitCast(b, self->binop_values(op, p, q, it), t, "");
             }
-            if (op == BIN_FADD) return LLVMBuildFAdd(b, l, r, "");
-            if (op == BIN_FSUB) return LLVMBuildFSub(b, l, r, "");
-            if (op == BIN_FMUL) return LLVMBuildFMul(b, l, r, "");
-            if (op == BIN_FDIV) return LLVMBuildFDiv(b, l, r, "");
+            if (op == ir::BIN_FADD) return LLVMBuildFAdd(b, l, r, "");
+            if (op == ir::BIN_FSUB) return LLVMBuildFSub(b, l, r, "");
+            if (op == ir::BIN_FMUL) return LLVMBuildFMul(b, l, r, "");
+            if (op == ir::BIN_FDIV) return LLVMBuildFDiv(b, l, r, "");
             self->fail(std::Fmt("operator {} on float vectors", op));
             return l;
         }
@@ -1035,20 +996,20 @@ private struct Fx {
         LLVMTypeRef vt = LLVMTypeOf(v);
         if (vt == dst) return v;
         LLVMBuilderRef b = self->b();
-        bool intish = op == CAST_SEXT || op == CAST_ZEXT || op == CAST_BOOLTOINT || op == CAST_TRUNC;
+        bool intish = op == ir::CAST_SEXT || op == ir::CAST_ZEXT || op == ir::CAST_BOOLTOINT || op == ir::CAST_TRUNC;
         if (intish && IsIntT(dst) && !IsFloatT(vt)) {
             LLVMValueRef i = self->as_int(v);
             u32 from = LLVMGetIntTypeWidth(LLVMTypeOf(i));
             u32 to = LLVMGetIntTypeWidth(dst);
             if (to < from) return LLVMBuildTrunc(b, i, dst, "");
             if (to == from) return i;
-            if (op == CAST_SEXT) return LLVMBuildSExt(b, i, dst, "");
+            if (op == ir::CAST_SEXT) return LLVMBuildSExt(b, i, dst, "");
             return LLVMBuildZExt(b, i, dst, "");
         }
-        if (op == CAST_SITOFP) return LLVMBuildSIToFP(b, self->as_int(v), dst, "");
-        if (op == CAST_UITOFP) return LLVMBuildUIToFP(b, self->as_int(v), dst, "");
-        if (op == CAST_FPTOSI) return self->float_to_int(v, dst, true);
-        if (op == CAST_FPTOUI) return self->float_to_int(v, dst, false);
+        if (op == ir::CAST_SITOFP) return LLVMBuildSIToFP(b, self->as_int(v), dst, "");
+        if (op == ir::CAST_UITOFP) return LLVMBuildUIToFP(b, self->as_int(v), dst, "");
+        if (op == ir::CAST_FPTOSI) return self->float_to_int(v, dst, true);
+        if (op == ir::CAST_FPTOUI) return self->float_to_int(v, dst, false);
         // The rest (and FPExt/FPTrunc, BitCast between double and long double)
         // convert by value.
         return self->coerce(v, dst);

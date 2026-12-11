@@ -1,0 +1,125 @@
+// What passes ask of an instruction: its operands, whether it defines a
+// value, whether it can go when that value is unused (sic-ir's
+// Instr::for_each_val, dest and is_pure), and value ids as array indexes.
+module ir;
+
+import std;
+
+const u32 NO_INDEX = 0xFFFFFFFF;
+
+// Arrays over a function's values have ValCount(f) entries: the locals by
+// id, then the parameters.
+u32 ValCount(Function *f)
+{
+    return f->next_val + (u32)f->params.size;
+}
+
+// The index of value `id` in such an array, or NO_INDEX for an id that is
+// neither (which a well-formed function doesn't use).
+u32 ValIndex(Function *f, u32 id)
+{
+    if (id < f->next_val) return id;
+    if (id >= PARAM_VAL_BASE && id - PARAM_VAL_BASE < (u32)f->params.size)
+        return f->next_val + (id - PARAM_VAL_BASE);
+    return NO_INDEX;
+}
+
+// Calls `out->add` on each operand of `in`, its callee included (Call's a,
+// VlaAlloc's and DynAlloca's allocator, VlaFree's free). A callee is never a
+// Local, so for the locals it uses this is Rust's for_each_val.
+void Operands(Function *f, Instr in, list<Val> *out)
+{
+    if (in.a.kind != ValKind::None) out->add(in.a);
+    if (in.b.kind != ValKind::None) out->add(in.b);
+    if (in.c.kind != ValKind::None) out->add(in.c);
+    for (u32 i = 0; i < in.args.count; i++)
+        out->add(f->operands[in.args.first + i]);
+    if (in.op == Op::InlineAsm) {
+        Asm a = f->asms[(u32)in.imm];
+        for (u32 i = 0; i < a.outputs.count; i++)
+            out->add(f->asm_operands[a.outputs.first + i].v);
+        for (u32 i = 0; i < a.args.count; i++)
+            out->add(f->asm_operands[a.args.first + i].v);
+    }
+}
+
+// The operand of a terminator, if it has one (else a None).
+Val TermOperand(Terminator t)
+{
+    TermKind k = t.kind;
+    if (k == TermKind::Ret || k == TermKind::CondJump || k == TermKind::Switch) return t.v;
+    Val none;
+    return none;
+}
+
+// The operands of every instruction and terminator of `f`.
+void FunctionOperands(Function *f, list<Val> *out)
+{
+    for (usize b = 0; b < f->blocks.size; b++) {
+        Block blk = f->blocks[b];
+        for (usize i = 0; i < blk.instrs.size; i++)
+            Operands(f, blk.instrs[i], out);
+        Val v = TermOperand(blk.term);
+        if (v.kind != ValKind::None) out->add(v);
+    }
+}
+
+static void MarkVal(Function *f, list<bool> *used, Val v)
+{
+    if (v.kind != ValKind::Local) return;
+    u32 i = ValIndex(f, v.id);
+    if (i != NO_INDEX) (*used)[i] = true;
+}
+
+// Sets `used` at ValIndex of every local an instruction or terminator of `f`
+// uses; `used` has ValCount(f) entries.
+void MarkUsed(Function *f, list<bool> *used)
+{
+    for (usize b = 0; b < f->blocks.size; b++) {
+        Block blk = f->blocks[b];
+        for (usize i = 0; i < blk.instrs.size; i++) {
+            Instr in = blk.instrs[i];
+            MarkVal(f, used, in.a);
+            MarkVal(f, used, in.b);
+            MarkVal(f, used, in.c);
+            for (u32 j = 0; j < in.args.count; j++)
+                MarkVal(f, used, f->operands[in.args.first + j]);
+            if (in.op == Op::InlineAsm) {
+                Asm a = f->asms[(u32)in.imm];
+                for (u32 j = 0; j < a.outputs.count; j++)
+                    MarkVal(f, used, f->asm_operands[a.outputs.first + j].v);
+                for (u32 j = 0; j < a.args.count; j++)
+                    MarkVal(f, used, f->asm_operands[a.args.first + j].v);
+            }
+        }
+        MarkVal(f, used, TermOperand(blk.term));
+    }
+}
+
+// Whether `in` defines a value, `in.dest`: Rust's `dest().is_some()`.
+bool HasDest(Instr in)
+{
+    Op o = in.op;
+    if (o == Op::Call || o == Op::CallIndirect) return (in.flags & HAS_DEST) != 0;
+    return !(o == Op::Store || o == Op::VolatileStore || o == Op::MemCopy || o == Op::MemSet
+             || o == Op::AtomicStore || o == Op::Fence || o == Op::VaStart || o == Op::VaEnd
+             || o == Op::SrcLine || o == Op::DbgVar || o == Op::VlaFree || o == Op::InlineAsm);
+}
+
+// Whether `in` has no effect but its value, so it can go when that is
+// unused. Loads (possibly volatile MMIO), stores, calls, allocas and
+// var-args never can, nor an integer division that may trap: a divisor of
+// zero, or -1 for a signed one (INT_MIN / -1).
+bool IsPure(Instr in)
+{
+    Op o = in.op;
+    if (o == Op::BinOp && in.sub >= BIN_SDIV && in.sub <= BIN_UREM) {
+        if (in.b.kind != ValKind::Int && in.b.kind != ValKind::UInt) return false;
+        bool sdiv = in.sub == BIN_SDIV || in.sub == BIN_SREM;
+        return in.b.bits != 0 && !(sdiv && in.b.bits == 0xFFFFFFFFFFFFFFFF);
+    }
+    return o == Op::BinOp || o == Op::UnaryOp || o == Op::Cmp || o == Op::Cast
+        || o == Op::BSwap || o == Op::GetFieldPtr || o == Op::GetElemPtr
+        || o == Op::PtrOffset || o == Op::Select || o == Op::VecMoveMask
+        || o == Op::Simd || o == Op::LoadReadonly;
+}

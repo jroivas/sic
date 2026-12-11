@@ -1,0 +1,142 @@
+// The optimizer's IR passes: sic-opt's ir/ (sic/design/opt.md). franken
+// hands a module over as `.sir` bytes, with which passes to run; the module
+// comes back, with whether a pass changed it.
+//
+// Each pass is `private bool Name(ir::Module *m, ...)`: it rewrites the
+// module in place and says whether it changed anything, exactly when
+// sic-opt's does, since that decides how often the pipeline repeats.
+module opt;
+
+import std;
+import ir;
+
+// The passes, in pipeline order (sic-opt's run_ir_passes), as bits of
+// Config.enabled and of Run's `mask`. SLOTS is what runs after the loop when
+// dce is on: prune_dead_blocks, then slots.
+const u32 INLINE = 1;
+const u32 VEC_SPLIT = 2;
+const u32 DEVIRTUAL = 4;
+const u32 IR_FOLD = 8;
+const u32 ALGEBRAIC = 16;
+const u32 DCE = 32;
+const u32 TREE_REC = 64;
+const u32 SLOTS = 128;
+static const u32 LOOP_PASSES = 127;   // all but SLOTS
+static const string NAMES = "inline vec-split devirtual ir-fold algebraic dce tree-rec slots";
+
+// The passes written so far: the others run in Rust.
+static const u32 BUILT = DCE;
+
+u32 Built() { return BUILT; }
+
+// sic-opt's PassConfig, as scalars (--emit-crate can't build a struct with a
+// list or set its strings).
+struct Config {
+    u32 enabled;          // the passes the -O level and -f flags turn on
+    bool sic;             // the source is SIC
+    bool debug;
+    u32 max_iters;
+    u32 inline_threshold;
+    bool inline_aggressive;
+};
+
+// What Run wrote: `size` bytes at `data` and whether a pass changed the
+// module, or an error (and no bytes).
+struct Output {
+    usize size;
+    u8 *data;
+    bool changed;
+    string error;
+};
+
+// Pass `bit`'s name, as sic-opt's IrPass::name.
+static string Name(u32 bit)
+{
+    list<string> names = NAMES.split(" ");
+    u32 i = 0;
+    while (bit > 1) {
+        bit >>= 1;
+        i++;
+    }
+    return names[i];
+}
+
+// Runs pass `bit` once.
+static bool RunPass(ir::Module *m, u32 bit, Config *c)
+{
+    if (bit == DCE) return Dce(m);
+    return false;
+}
+
+// What runs after the pipeline when dce is on.
+static bool RunSlots(ir::Module *m, Config *c)
+{
+    return false;
+}
+
+// sic-opt's IrPassManager::run over the passes in `mask`: the whole pipeline
+// again until a round changes nothing, at most max_iters rounds.
+static bool Fixpoint(ir::Module *m, u32 mask, Config *c)
+{
+    if (mask == 0) return false;
+    if (c->debug) {
+        string names = "";
+        for (u32 bit = 1; bit < SLOTS; bit <<= 1)
+            if ((mask & bit) != 0) names = names == "" ? Name(bit) : names + ", " + Name(bit);
+        std::Println("ir passes: {}", names, target=2);
+    }
+    bool ever = false;
+    for (u32 iter = 0; iter < c->max_iters; iter++) {
+        bool changed = false;
+        for (u32 bit = 1; bit < SLOTS; bit <<= 1)
+            if ((mask & bit) != 0 && RunPass(m, bit, c)) changed = true;
+        if (!changed) return ever;
+        ever = true;
+        if (iter + 1 == c->max_iters && c->debug)
+            std::Println("ir passes: hit fixpoint cap ({} iters)", c->max_iters, target=2);
+    }
+    return ever;
+}
+
+// Runs passes on the module in `sir` and writes it again.
+//  - `fixpoint`: the whole IR stage, sic-opt's run_ir_passes: the passes
+//    Config.enabled names to a fixpoint, then SLOTS if dce is on. franken
+//    asks for this only when every enabled pass is built.
+//  - Else one round of the passes in `mask`, in pipeline order (SLOTS
+//    last), for franken's pipeline of Rust and SIC passes. `round` is the
+//    round's number in that pipeline's fixpoint (0 first): a pass that keeps
+//    state across rounds starts it at 0.
+Output Run(string sir, u32 mask, u32 round, bool fixpoint, Config *c)
+{
+    Output r;
+    ir::Module m;
+    string err = ir::ReadSir((u8 *)sir.data, sir.size, &m);
+    if (err != "") {
+        r.error = "reading the module: " + err;
+        return r;
+    }
+    if (fixpoint) {
+        r.changed = Fixpoint(&m, c->enabled & LOOP_PASSES, c);
+        if ((c->enabled & DCE) != 0 && RunSlots(&m, c)) r.changed = true;
+    } else {
+        for (u32 bit = 1; bit < SLOTS; bit <<= 1)
+            if ((mask & bit) != 0 && RunPass(&m, bit, c)) r.changed = true;
+        if ((mask & SLOTS) != 0 && RunSlots(&m, c)) r.changed = true;
+    }
+    std::buffer::Buffer out;
+    if (!ir::WriteSir(&m, m.producer, &out)) {
+        r.error = "out of memory";
+        return r;
+    }
+    r.size = out.size;
+    r.data = out.take();
+    return r;
+}
+
+// Frees what Run allocated.
+void Free(Output *r)
+{
+    if (r->data != NULL) del r->data;
+    r->data = NULL;
+    r->size = 0;
+}

@@ -232,7 +232,9 @@ sic/
   ir/              module `ir`: the IR's types, ReadSir and WriteSir (step 2)
   llvm/            module `llvm`: the LLVM back end (step 3); llvmc.sic is
                    LLVM-C, tests/llvm/headers.sh checks it
-  opt/  parser/  lower/  driver/  ...
+  opt/             module `opt`: the IR passes (step 4), one file a pass;
+                   each is the stage `opt.<pass>` (sic/design/opt.md)
+  parser/  lower/  driver/  ...
   franken/         Rust crate: siccomp crates by path + the SIC parts
     build.rs       links each built sic/<part> library, sets cfg(sic_<part>)
     src/main.rs    the driver library with SIC stages swapped in
@@ -342,6 +344,9 @@ when it blocks a part. Some will show up soon:
   method's header as "expected `;` after the member declaration"; and a
   struct closed with `}` alone, followed by `private T f(…)`, takes `private`
   for a variable of the struct type ("expected `;` after the declaration").
+- `--emit-crate` writes helpers that name Rust's `Result`, so a SIC struct
+  called `Result` breaks the crate (`opt::Run` returns an `Output`). The
+  helpers should say `std::result::Result`.
 - `--emit-crate` can't build a struct or set its `string` fields from Rust:
   `llvm::Options` holds scalars only (built zeroed), and `Compile` takes the
   strings as parameters.

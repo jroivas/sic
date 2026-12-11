@@ -8,38 +8,6 @@ import std;
 // The value id of parameter 0: parameters are numbered from here.
 const u32 PARAM_VAL_BASE = 0x10000;
 
-// Calls `out->add` on each operand of `in`, its callee included (Call's a,
-// VlaAlloc's and DynAlloca's allocator, VlaFree's free).
-static void Operands(Function *f, Instr in, list<Val> *out)
-{
-    if (in.a.kind != ValKind::None) out->add(in.a);
-    if (in.b.kind != ValKind::None) out->add(in.b);
-    if (in.c.kind != ValKind::None) out->add(in.c);
-    for (u32 i = 0; i < in.args.count; i++)
-        out->add(f->operands[in.args.first + i]);
-    if (in.op == Op::InlineAsm) {
-        Asm a = f->asms[(u32)in.imm];
-        for (u32 i = 0; i < a.outputs.count; i++)
-            out->add(f->asm_operands[a.outputs.first + i].v);
-        for (u32 i = 0; i < a.args.count; i++)
-            out->add(f->asm_operands[a.args.first + i].v);
-    }
-}
-
-// The operands of every instruction and terminator of `f`.
-static void FunctionOperands(Function *f, list<Val> *out)
-{
-    for (usize b = 0; b < f->blocks.size; b++) {
-        Block blk = f->blocks[b];
-        for (usize i = 0; i < blk.instrs.size; i++)
-            Operands(f, blk.instrs[i], out);
-        TermKind k = blk.term.kind;
-        if ((k == TermKind::Ret || k == TermKind::CondJump || k == TermKind::Switch)
-            && blk.term.v.kind != ValKind::None)
-            out->add(blk.term.v);
-    }
-}
-
 static bool IsNameByte(u8 c)
 {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')

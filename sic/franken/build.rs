@@ -9,9 +9,10 @@
 use std::path::Path;
 
 /// The parts there are, as sic/<name>/ folders; parts.rs lists the stages they
-/// give. irtrip is no stage: it is `SIC_SIR_ROUNDTRIP=sic`. llvm needs LLVM,
-/// so only with the `llvm` feature (whose inkwell links libLLVM).
-const PARTS: &[&str] = &["lexer", "irtrip", "llvm"];
+/// give (opt: the `opt.<pass>` stages). irtrip is no stage: it is
+/// `SIC_SIR_ROUNDTRIP=sic`. llvm needs LLVM, so only with the `llvm` feature
+/// (whose inkwell links libLLVM).
+const PARTS: &[&str] = &["lexer", "irtrip", "opt", "llvm"];
 
 /// The libraries the parts import, as sic/build.sh's LIBS, in link order (a
 /// library before the ones it imports).

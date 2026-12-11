@@ -83,6 +83,68 @@ const u16 HAS_STR = 2;     // GetFieldPtr: there is a struct_name
 const u16 HAS_IMM = 4;     // Alloca: there is an align
 const u16 IS_PARAM = 8;    // DbgVar
 
+// Instr.sub of BinOp, UnaryOp, Cmp and Cast (sir.md's appendix numbering).
+const u8 BIN_ADD = 0;
+const u8 BIN_SUB = 1;
+const u8 BIN_MUL = 2;
+const u8 BIN_SDIV = 3;
+const u8 BIN_UDIV = 4;
+const u8 BIN_SREM = 5;
+const u8 BIN_UREM = 6;
+const u8 BIN_FADD = 7;
+const u8 BIN_FSUB = 8;
+const u8 BIN_FMUL = 9;
+const u8 BIN_FDIV = 10;
+const u8 BIN_FREM = 11;
+const u8 BIN_AND = 12;
+const u8 BIN_OR = 13;
+const u8 BIN_XOR = 14;
+const u8 BIN_SHL = 15;
+const u8 BIN_ASHR = 16;
+const u8 BIN_LSHR = 17;
+const u8 BIN_ROTL = 18;
+const u8 BIN_ROTR = 19;
+
+const u8 UN_NEG = 0;
+const u8 UN_FNEG = 1;
+const u8 UN_NOT = 2;
+const u8 UN_BOOLNOT = 3;
+const u8 UN_CLZ = 4;
+const u8 UN_CTZ = 5;
+const u8 UN_POPCNT = 6;
+
+const u8 CMP_IEQ = 0;
+const u8 CMP_INE = 1;
+const u8 CMP_ISLT = 2;
+const u8 CMP_ISLE = 3;
+const u8 CMP_ISGT = 4;
+const u8 CMP_ISGE = 5;
+const u8 CMP_IULT = 6;
+const u8 CMP_IULE = 7;
+const u8 CMP_IUGT = 8;
+const u8 CMP_IUGE = 9;
+const u8 CMP_FOEQ = 10;
+const u8 CMP_FONE = 11;
+const u8 CMP_FOLT = 12;
+const u8 CMP_FOLE = 13;
+const u8 CMP_FOGT = 14;
+const u8 CMP_FOGE = 15;
+
+const u8 CAST_SEXT = 0;
+const u8 CAST_ZEXT = 1;
+const u8 CAST_TRUNC = 2;
+const u8 CAST_INTTOPTR = 3;
+const u8 CAST_PTRTOINT = 4;
+const u8 CAST_BITCAST = 5;
+const u8 CAST_SITOFP = 6;
+const u8 CAST_UITOFP = 7;
+const u8 CAST_FPTOSI = 8;
+const u8 CAST_FPTOUI = 9;
+const u8 CAST_FPEXT = 10;
+const u8 CAST_FPTRUNC = 11;
+const u8 CAST_BOOLTOINT = 12;
+const u8 CAST_TYPED = 13;
+
 // The SIMD ops whose data is in `imm` (sir.md's appendix numbering).
 const u8 SIMD_ICMP = 40;
 const u8 SIMD_FCMP = 41;

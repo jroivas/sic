@@ -1,0 +1,46 @@
+// Dead-code elimination: sic-opt's dce.rs. A pure instruction (ir::IsPure)
+// whose value nothing uses goes, again and again in a function until none
+// is left: removing one can leave its operands' definitions unused too.
+module opt;
+
+import std;
+import ir;
+
+private bool Dce(ir::Module *m)
+{
+    bool changed = false;
+    for (usize fi = 0; fi < m->functions.size; fi++) {
+        // A copy shares the blocks: what it changes is the module's.
+        ir::Function f = m->functions[fi];
+        u32 n = ir::ValCount(&f);
+        while (true) {
+            list<bool> used;
+            for (u32 i = 0; i < n; i++) used.add(false);
+            ir::MarkUsed(&f, &used);
+            bool removed = false;
+            for (usize b = 0; b < f.blocks.size; b++) {
+                list<ir::Instr> instrs = f.blocks[b].instrs;
+                list<ir::Instr> kept;
+                bool dropped = false;
+                for (usize i = 0; i < instrs.size; i++) {
+                    ir::Instr in = instrs[i];
+                    if (ir::HasDest(in) && ir::IsPure(in)) {
+                        u32 x = ir::ValIndex(&f, in.dest);
+                        if (x != ir::NO_INDEX && !used[x]) {
+                            dropped = true;
+                            continue;
+                        }
+                    }
+                    kept.add(in);
+                }
+                if (dropped) {
+                    f.blocks[b].instrs = kept;
+                    removed = true;
+                }
+            }
+            if (!removed) break;
+            changed = true;
+        }
+    }
+    return changed;
+}
