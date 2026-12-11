@@ -1,0 +1,509 @@
+// What a value is once the IR passes have run, as an immediate: an integer,
+// or a symbol plus an offset; sic-opt's asm_imm.rs Resolver. With it, the
+// branches a constant decides become jumps and the blocks they cut off are
+// emptied (prune_dead_blocks); specialize_asm prints "i" operands with it.
+//
+// No mem2reg runs on the IR, so a value reaches its use through stack slots:
+// a slot whose one store is the value, and which is otherwise only loaded,
+// is followed.
+module opt;
+
+import std;
+import ir;
+
+// An immediate: `v`, or with `sym` the address of `name` plus `v`.
+private struct Imm {
+    bool sym;
+    i64 v;
+    string name;
+};
+
+static Imm ImmInt(i64 v)
+{
+    Imm i;
+    i.v = v;
+    return i;
+}
+
+static Imm ImmSym(string name, i64 off)
+{
+    Imm i;
+    i.sym = true;
+    i.name = name;
+    i.v = off;
+    return i;
+}
+
+// Whether `v` is local `id`.
+private bool IsLocal(ir::Val v, u32 id)
+{
+    return v.kind == ir::ValKind::Local && v.id == id;
+}
+
+// Whether instruction `in` of `f` has local `id` among its operands (Rust's
+// for_each_val; a callee is never a local).
+private bool UsesLocal(ir::Function *f, ir::Instr in, u32 id)
+{
+    if (IsLocal(in.a, id) || IsLocal(in.b, id) || IsLocal(in.c, id)) return true;
+    for (u32 j = 0; j < in.args.count; j++)
+        if (IsLocal(f->operands[in.args.first + j], id)) return true;
+    if (in.op == ir::Op::InlineAsm) {
+        ir::Asm a = f->asms[(u32)in.imm];
+        for (u32 j = 0; j < a.outputs.count; j++)
+            if (IsLocal(f->asm_operands[a.outputs.first + j].v, id)) return true;
+        for (u32 j = 0; j < a.args.count; j++)
+            if (IsLocal(f->asm_operands[a.args.first + j].v, id)) return true;
+    }
+    return false;
+}
+
+// `in` is an InlineAsm that stores a register output into slot `id`.
+static bool WritesOutput(ir::Function *f, ir::Instr in, u32 id)
+{
+    if (in.op != ir::Op::InlineAsm) return false;
+    ir::Asm a = f->asms[(u32)in.imm];
+    for (u32 j = 0; j < a.outputs.count; j++)
+        if (IsLocal(f->asm_operands[a.outputs.first + j].v, id)) return true;
+    return false;
+}
+
+// `in` uses slot `id` only as an asm register output.
+static bool OnlyOutput(ir::Function *f, ir::Instr in, u32 id)
+{
+    if (!WritesOutput(f, in, id)) return false;
+    ir::Asm a = f->asms[(u32)in.imm];
+    for (u32 j = 0; j < a.args.count; j++)
+        if (IsLocal(f->asm_operands[a.args.first + j].v, id)) return false;
+    return true;
+}
+
+// Values in one function: where each local of the kinds followed is defined.
+private struct Resolver {
+    ir::Module *m;
+    ir::Function f;
+    list<bool> has_def;      // by ir::ValIndex
+    list<u32> def_block;
+    list<u32> def_index;
+    list<string> used_fns;   // defined functions whose address an operand took
+};
+
+private Resolver NewResolver(ir::Module *m, ir::Function f)
+{
+    Resolver r;
+    r.m = m;
+    r.f = f;
+    u32 n = ir::ValCount(&f);
+    for (u32 i = 0; i < n; i++) {
+        r.has_def.add(false);
+        r.def_block.add(0);
+        r.def_index.add(0);
+    }
+    for (usize b = 0; b < f.blocks.size; b++) {
+        list<ir::Instr> instrs = f.blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Op o = instrs[i].op;
+            if (!(o == ir::Op::Alloca || o == ir::Op::Load || o == ir::Op::Cast || o == ir::Op::PtrOffset
+                  || o == ir::Op::GetElemPtr || o == ir::Op::GetFieldPtr || o == ir::Op::BinOp
+                  || o == ir::Op::Select || o == ir::Op::Cmp || o == ir::Op::UnaryOp))
+                continue;
+            u32 x = ir::ValIndex(&f, instrs[i].dest);
+            if (x == ir::NO_INDEX) continue;
+            r.has_def[x] = true;
+            r.def_block[x] = (u32)b;
+            r.def_index[x] = (u32)i;
+        }
+    }
+    return r;
+}
+
+static bool DefOf(Resolver *r, u32 id, ir::Instr *out)
+{
+    u32 x = ir::ValIndex(&r->f, id);
+    if (x == ir::NO_INDEX || !r->has_def[x]) return false;
+    *out = r->f.blocks[r->def_block[x]].instrs[r->def_index[x]];
+    return true;
+}
+
+// Whether slot `id` is used only by loads from it and stores into it.
+static bool SlotPrivate(Resolver *r, u32 id)
+{
+    ir::Function *f = &r->f;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op == ir::Op::Load && IsLocal(in.a, id)) continue;
+            if (in.op == ir::Op::Store && IsLocal(in.b, id) && !IsLocal(in.a, id)) continue;
+            if (OnlyOutput(f, in, id)) continue;
+            if (UsesLocal(f, in, id)) return false;
+        }
+        if (IsLocal(ir::TermOperand(f->blocks[b].term), id)) return false;
+    }
+    return true;
+}
+
+// The value slot `id` always holds: its only store, when every other use of
+// the slot is a load.
+static bool SlotValue(Resolver *r, u32 id, ir::Val *out)
+{
+    ir::Function *f = &r->f;
+    u32 n = 0;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op == ir::Op::Load && IsLocal(in.a, id)) continue;
+            if (in.op == ir::Op::Store && IsLocal(in.b, id) && !IsLocal(in.a, id)) {
+                n++;
+                *out = in.a;
+                continue;
+            }
+            // A store of what an asm leaves there: not one value.
+            if (OnlyOutput(f, in, id)) {
+                n += 2;
+                continue;
+            }
+            if (UsesLocal(f, in, id)) return false;
+        }
+        if (IsLocal(ir::TermOperand(f->blocks[b].term), id)) return false;
+    }
+    return n == 1;
+}
+
+// The value load `load` reads from slot `slot`: the closest earlier store to
+// it in the same block (Linux's rip_rel_ptr(p) stores its asm output back
+// into p, after the asm read it), or, with none there, the slot's only store.
+// Only for a slot whose address never escapes.
+static bool LoadedValue(Resolver *r, u32 load, u32 slot, ir::Val *out)
+{
+    if (!SlotPrivate(r, slot)) return false;
+    u32 x = ir::ValIndex(&r->f, load);
+    if (x == ir::NO_INDEX || !r->has_def[x]) return false;
+    list<ir::Instr> instrs = r->f.blocks[r->def_block[x]].instrs;
+    for (u32 i = r->def_index[x]; i > 0; i--) {
+        ir::Instr in = instrs[i - 1];
+        if (in.op == ir::Op::Store && IsLocal(in.b, slot)) {
+            *out = in.a;
+            return true;
+        }
+        // An asm's register output stored there: no value known here.
+        if (WritesOutput(&r->f, in, slot)) return false;
+    }
+    return SlotValue(r, slot, out);
+}
+
+static u32 ImmBits(ir::Module *m, u32 ty)
+{
+    ir::Type t = m->types[ty];
+    if (t.kind == ir::TypeKind::Int) return t.bits;
+    if (t.kind == ir::TypeKind::Bool) return 1;
+    return 64;
+}
+
+// `v` as an integer of type `ty`, its width and signedness.
+static i64 Truncate(ir::Module *m, i64 v, u32 ty)
+{
+    ir::Type t = m->types[ty];
+    if (t.kind == ir::TypeKind::Int && t.bits < 64) {
+        u64 mask = ((u64)1 << t.bits) - 1;
+        u64 u = (u64)v & mask;
+        if (t.is_signed && ((u >> (t.bits - 1)) & 1) == 1) return (i64)(u | ~mask);
+        return (i64)u;
+    }
+    if (t.kind == ir::TypeKind::Bool) return v != 0 ? 1 : 0;
+    return v;
+}
+
+static Imm Add(Imm x, i64 o)
+{
+    x.v = (i64)((u64)x.v + (u64)o);
+    return x;
+}
+
+private bool Resolve(Resolver *r, ir::Val v, u32 depth, Imm *out)
+{
+    if (depth > 64) return false;
+    ir::Module *m = r->m;
+    ir::ValKind k = v.kind;
+    if (k == ir::ValKind::Int || k == ir::ValKind::UInt || k == ir::ValKind::Bool) {
+        *out = ImmInt((i64)v.bits);
+        return true;
+    }
+    if (k == ir::ValKind::Null) {
+        *out = ImmInt(0);
+        return true;
+    }
+    if (k == ir::ValKind::GlobalAddr || k == ir::ValKind::Global) {
+        *out = ImmSym(m->globals[v.id].name, 0);
+        return true;
+    }
+    if (k == ir::ValKind::Extern) {
+        *out = ImmSym(m->externs[v.id].name, 0);
+        return true;
+    }
+    if (k == ir::ValKind::Func) {
+        r->used_fns.add(m->functions[v.id].name);
+        *out = ImmSym(m->functions[v.id].name, 0);
+        return true;
+    }
+    if (k != ir::ValKind::Local) return false;
+    ir::Instr in;
+    if (!DefOf(r, v.id, &in)) return false;
+    ir::Op o = in.op;
+    if (o == ir::Op::Load) {
+        ir::Instr slot;
+        if (in.a.kind != ir::ValKind::Local || !DefOf(r, in.a.id, &slot) || slot.op != ir::Op::Alloca) return false;
+        ir::Val stored;
+        if (!LoadedValue(r, v.id, in.a.id, &stored)) return false;
+        return Resolve(r, stored, depth + 1, out);
+    }
+    if (o == ir::Op::Cast) {
+        Imm x;
+        if (!Resolve(r, in.a, depth + 1, &x)) return false;
+        u8 c = in.sub;
+        ir::TypeKind to = m->types[in.ty].kind;
+        if (c == ir::CAST_BITCAST && !x.sym && to == ir::TypeKind::Int) *out = ImmInt(Truncate(m, x.v, in.ty));
+        else if (c == ir::CAST_PTRTOINT || c == ir::CAST_INTTOPTR || c == ir::CAST_BITCAST) *out = x;
+        else if (c == ir::CAST_SEXT && !x.sym) *out = x;
+        // The source width isn't known here: only a non-negative value
+        // zero-extends to itself.
+        else if (c == ir::CAST_ZEXT && !x.sym && x.v >= 0) *out = x;
+        else if (c == ir::CAST_TRUNC && !x.sym) *out = ImmInt(Truncate(m, x.v, in.ty));
+        else return false;
+        return true;
+    }
+    if (o == ir::Op::PtrOffset || o == ir::Op::GetElemPtr) {
+        Imm b;
+        Imm i;
+        if (!Resolve(r, in.a, depth + 1, &b) || !Resolve(r, in.b, depth + 1, &i) || i.sym) return false;
+        *out = Add(b, o == ir::Op::PtrOffset ? i.v : (i64)((u64)i.v * in.imm));
+        return true;
+    }
+    if (o == ir::Op::GetFieldPtr) {
+        Imm b;
+        if (!Resolve(r, in.a, depth + 1, &b)) return false;
+        *out = Add(b, (i64)in.imm2);
+        return true;
+    }
+    if (o == ir::Op::BinOp) {
+        Imm l;
+        Imm rr;
+        if (!Resolve(r, in.a, depth + 1, &l) || !Resolve(r, in.b, depth + 1, &rr)) return false;
+        u8 op = in.sub;
+        if (!l.sym && !rr.sym) {
+            // Values are i64 here: nothing wider folds, and a shift count must
+            // be below the type's width.
+            i64 a = l.v;
+            i64 b = rr.v;
+            u32 bits = ImmBits(m, in.ty);
+            if (bits > 64) return false;
+            bool shift = op == ir::BIN_SHL || op == ir::BIN_ASHR || op == ir::BIN_LSHR;
+            if (shift && (b < 0 || b >= (i64)bits)) return false;
+            u64 mask = bits >= 64 ? 0xFFFFFFFFFFFFFFFF : ((u64)1 << bits) - 1;
+            i64 x;
+            if (op == ir::BIN_ADD) x = (i64)((u64)a + (u64)b);
+            else if (op == ir::BIN_SUB) x = (i64)((u64)a - (u64)b);
+            else if (op == ir::BIN_MUL) x = (i64)((u64)a * (u64)b);
+            else if (op == ir::BIN_AND) x = a & b;
+            else if (op == ir::BIN_OR) x = a | b;
+            else if (op == ir::BIN_XOR) x = a ^ b;
+            else if (op == ir::BIN_SHL) x = (i64)((u64)a << (u64)b);
+            else if (op == ir::BIN_ASHR) x = a >> b;
+            else if (op == ir::BIN_LSHR) x = (i64)(((u64)a & mask) >> (u64)b);
+            else return false;
+            *out = ImmInt(Truncate(m, x, in.ty));
+            return true;
+        }
+        if (l.sym && !rr.sym && op == ir::BIN_ADD) *out = Add(l, rr.v);
+        else if (!l.sym && rr.sym && op == ir::BIN_ADD) *out = Add(rr, l.v);
+        else if (l.sym && !rr.sym && op == ir::BIN_SUB) *out = Add(l, (i64)(0 - (u64)rr.v));
+        else if (l.sym && rr.sym && op == ir::BIN_SUB && l.name == rr.name) *out = ImmInt(l.v - rr.v);
+        else return false;
+        return true;
+    }
+    if (o == ir::Op::Cmp) {
+        Imm l;
+        Imm rr;
+        if (!Resolve(r, in.a, depth + 1, &l) || !Resolve(r, in.b, depth + 1, &rr) || l.sym || rr.sym) return false;
+        u32 bits = ImmBits(m, in.ty);
+        if (bits > 64) return false;
+        u64 mask = bits >= 64 ? 0xFFFFFFFFFFFFFFFF : ((u64)1 << bits) - 1;
+        u64 ua = (u64)l.v & mask;
+        u64 ub = (u64)rr.v & mask;
+        i64 sa = (i64)ua;
+        i64 sb = (i64)ub;
+        if (bits < 64 && ((ua >> (bits - 1)) & 1) == 1) sa = (i64)(ua | ~mask);
+        if (bits < 64 && ((ub >> (bits - 1)) & 1) == 1) sb = (i64)(ub | ~mask);
+        u8 c = in.sub;
+        bool t;
+        if (c == ir::CMP_IEQ) t = ua == ub;
+        else if (c == ir::CMP_INE) t = ua != ub;
+        else if (c == ir::CMP_ISLT) t = sa < sb;
+        else if (c == ir::CMP_ISLE) t = sa <= sb;
+        else if (c == ir::CMP_ISGT) t = sa > sb;
+        else if (c == ir::CMP_ISGE) t = sa >= sb;
+        else if (c == ir::CMP_IULT) t = ua < ub;
+        else if (c == ir::CMP_IULE) t = ua <= ub;
+        else if (c == ir::CMP_IUGT) t = ua > ub;
+        else if (c == ir::CMP_IUGE) t = ua >= ub;
+        else return false;
+        *out = ImmInt(t ? 1 : 0);
+        return true;
+    }
+    if (o == ir::Op::UnaryOp) {
+        Imm x;
+        if (!Resolve(r, in.a, depth + 1, &x) || x.sym) return false;
+        if (in.sub == ir::UN_NEG) *out = ImmInt(Truncate(m, (i64)(0 - (u64)x.v), in.ty));
+        else if (in.sub == ir::UN_NOT) *out = ImmInt(Truncate(m, ~x.v, in.ty));
+        else if (in.sub == ir::UN_BOOLNOT) *out = ImmInt(x.v == 0 ? 1 : 0);
+        else return false;
+        return true;
+    }
+    if (o == ir::Op::Select) {
+        Imm c;
+        if (!Resolve(r, in.a, depth + 1, &c) || c.sym) return false;
+        return Resolve(r, c.v != 0 ? in.b : in.c, depth + 1, out);
+    }
+    return false;
+}
+
+private ir::Terminator JumpTo(u32 block)
+{
+    ir::Terminator t;
+    t.kind = ir::TermKind::Jump;
+    t.a = block;
+    return t;
+}
+
+// Each branch whose condition resolves to a constant becomes a jump: Linux's
+// `switch (sizeof(*ptr)) { case 1: asm("cmpxchgb ...") ... }` must not reach
+// the assembler through its dead arms.
+static void FoldConstantBranches(ir::Module *m)
+{
+    for (usize fi = 0; fi < m->functions.size; fi++) {
+        ir::Function f = m->functions[fi];
+        Resolver r = NewResolver(m, f);
+        list<u32> fold_block;
+        list<u32> fold_to;
+        for (usize b = 0; b < f.blocks.size; b++) {
+            ir::Terminator t = f.blocks[b].term;
+            Imm x;
+            if (t.kind == ir::TermKind::CondJump) {
+                if (Resolve(&r, t.v, 0, &x) && !x.sym) {
+                    fold_block.add((u32)b);
+                    fold_to.add(x.v != 0 ? t.a : t.b);
+                }
+            } else if (t.kind == ir::TermKind::Switch) {
+                if (Resolve(&r, t.v, 0, &x) && !x.sym) {
+                    u32 to = t.a;
+                    for (u32 j = 0; j < t.arms.count; j++) {
+                        ir::Arm arm = f.arms[t.arms.first + j];
+                        if (arm.value == x.v) {
+                            to = arm.block;
+                            break;
+                        }
+                    }
+                    fold_block.add((u32)b);
+                    fold_to.add(to);
+                }
+            }
+        }
+        for (usize i = 0; i < fold_block.size; i++) f.blocks[fold_block[i]].term = JumpTo(fold_to[i]);
+    }
+}
+
+// A terminator's successors, by block id: Rust's order (a switch's default
+// first, then its arms).
+private list<u32> Successors(ir::Function *f, ir::Terminator t)
+{
+    list<u32> out;
+    if (t.kind == ir::TermKind::Jump) {
+        out.add(t.a);
+    } else if (t.kind == ir::TermKind::CondJump) {
+        out.add(t.a);
+        out.add(t.b);
+    } else if (t.kind == ir::TermKind::Switch) {
+        out.add(t.a);
+        for (u32 j = 0; j < t.arms.count; j++) out.add(f->arms[t.arms.first + j].block);
+    }
+    return out;
+}
+
+// Block id → its index + 1 (0: no such block).
+private dict<u32, u32> BlockIndex(ir::Function *f)
+{
+    dict<u32, u32> index;
+    for (usize b = 0; b < f->blocks.size; b++) index[f->blocks[b].id] = (u32)b + 1;
+    return index;
+}
+
+// Fold constant branches and empty the blocks they cut off, so a call only
+// dead code makes keeps nothing alive (Linux leaves references to what a
+// disabled config doesn't define in such branches). A dead block keeps what
+// live code may still name: a variable's slot, when a goto jumps past its
+// declaration.
+private void PruneDeadBlocks(ir::Module *m)
+{
+    FoldConstantBranches(m);
+    for (usize fi = 0; fi < m->functions.size; fi++) {
+        ir::Function f = m->functions[fi];
+        if (f.blocks.size == 0) continue;
+        dict<u32, u32> index = BlockIndex(&f);
+        list<bool> live;
+        for (usize b = 0; b < f.blocks.size; b++) live.add(false);
+        list<u32> work;
+        work.add(0);
+        usize nlive = 0;
+        while (work.size > 0) {
+            u32 i = work.pop();
+            if (live[i]) continue;
+            live[i] = true;
+            nlive++;
+            list<u32> succ = Successors(&f, f.blocks[i].term);
+            for (usize s = 0; s < succ.size; s++) {
+                u32 x = index[succ[s]];
+                if (x != 0) work.add(x - 1);
+            }
+        }
+        if (nlive == f.blocks.size) continue;
+        list<bool> used;
+        u32 n = ir::ValCount(&f);
+        for (u32 i = 0; i < n; i++) used.add(false);
+        for (usize b = 0; b < f.blocks.size; b++) {
+            if (!live[b]) continue;
+            list<ir::Instr> instrs = f.blocks[b].instrs;
+            for (usize i = 0; i < instrs.size; i++) {
+                list<ir::Val> ops;
+                ir::Operands(&f, instrs[i], &ops);
+                for (usize j = 0; j < ops.size; j++) {
+                    if (ops[j].kind != ir::ValKind::Local) continue;
+                    u32 x = ir::ValIndex(&f, ops[j].id);
+                    if (x != ir::NO_INDEX) used[x] = true;
+                }
+            }
+            ir::Val t = ir::TermOperand(f.blocks[b].term);
+            if (t.kind == ir::ValKind::Local) {
+                u32 x = ir::ValIndex(&f, t.id);
+                if (x != ir::NO_INDEX) used[x] = true;
+            }
+        }
+        for (usize b = 0; b < f.blocks.size; b++) {
+            if (live[b]) continue;
+            list<ir::Instr> instrs = f.blocks[b].instrs;
+            list<ir::Instr> kept;
+            for (usize i = 0; i < instrs.size; i++) {
+                ir::Instr in = instrs[i];
+                bool keep = in.op == ir::Op::Alloca;
+                if (!keep && ir::HasDest(in)) {
+                    u32 x = ir::ValIndex(&f, in.dest);
+                    keep = x != ir::NO_INDEX && used[x];
+                }
+                if (keep) kept.add(in);
+            }
+            f.blocks[b].instrs = kept;
+            ir::Terminator t;
+            t.kind = ir::TermKind::Unreachable;
+            f.blocks[b].term = t;
+        }
+    }
+}

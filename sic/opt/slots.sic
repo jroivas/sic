@@ -1,0 +1,1361 @@
+// Local variables after inlining: sic-opt's ir/slots.rs, run after the pass
+// pipeline when dce is on. The front end gives every variable and parameter
+// a stack slot, so what one holds stays hidden from the passes that fold on
+// values; Linux relies on it being seen through (a canary a compiler must
+// prove impossible, a parameter that is the same constant at every call).
+//  - A slot stored once before all its loads is that value; a slot nothing
+//    loads needs no stores.
+//  - For every integer in a slot whose address doesn't escape, the set of
+//    values it can hold, through stores and narrowed on the branches testing
+//    it.
+//  - A parameter of a static function that every call passes one constant.
+// Volatile slots stay as they are, and so does all of a function that can
+// return twice (setjmp).
+module opt;
+
+import std;
+import ir;
+
+// A function with more than this many (locations × blocks) is left alone.
+static const u32 MAX_WORK = 4000000;
+static const i32 MAX_VALUES = 16;
+static const u32 NO = 0xFFFFFFFF;
+
+// The values an integer location can hold: n of them, or any (n -1).
+private struct Vals {
+    i32 n;
+    i64 v[16];
+};
+
+static Vals AnyVals()
+{
+    Vals x;
+    x.n = -1;
+    return x;
+}
+
+static Vals OneVal(i64 k)
+{
+    Vals x;
+    x.n = 1;
+    x.v[0] = k;
+    return x;
+}
+
+static bool HasVal(Vals *s, i64 k)
+{
+    for (i32 i = 0; i < s->n; i++)
+        if (s->v[i] == k) return true;
+    return false;
+}
+
+// What `v` becomes on a branch where the location equals k (eq) or not;
+// false when that branch can't be taken.
+static bool Narrow(Vals v, i64 k, bool eq, Vals *out)
+{
+    if (v.n < 0) {
+        *out = eq ? OneVal(k) : v;
+        return true;
+    }
+    if (eq) {
+        if (!HasVal(&v, k)) return false;
+        *out = OneVal(k);
+        return true;
+    }
+    Vals r;
+    r.n = 0;
+    for (i32 i = 0; i < v.n; i++)
+        if (v.v[i] != k) r.v[r.n++] = v.v[i];
+    if (r.n == 0) return false;
+    *out = r;
+    return true;
+}
+
+// `into` ∪ `from`; more than MAX_VALUES is any. Whether `into` changed.
+static bool JoinVals(Vals *into, Vals from)
+{
+    if (into->n < 0) return false;
+    if (from.n < 0) {
+        into->n = -1;
+        return true;
+    }
+    bool changed = false;
+    for (i32 i = 0; i < from.n; i++) {
+        if (HasVal(into, from.v[i])) continue;
+        changed = true;
+        if (into->n == MAX_VALUES) {
+            into->n = -1;
+            return true;
+        }
+        into->v[into->n++] = from.v[i];
+    }
+    return changed;
+}
+
+static i64 Norm(i64 v, u32 bits)
+{
+    return bits >= 64 ? v : v & (i64)(((u64)1 << bits) - 1);
+}
+
+static i64 SignExtend(i64 v, u32 bits)
+{
+    if (bits >= 64) return v;
+    u32 s = 64 - bits;
+    return (i64)((u64)v << s) >> s;
+}
+
+// An Int or UInt constant's value.
+static bool ConstInt(ir::Val v, i64 *out)
+{
+    if (v.kind != ir::ValKind::Int && v.kind != ir::ValKind::UInt) return false;
+    *out = (i64)v.bits;
+    return true;
+}
+
+static bool IsConstVal(ir::Val v)
+{
+    ir::ValKind k = v.kind;
+    return !(k == ir::ValKind::None || k == ir::ValKind::Local || k == ir::ValKind::Global
+             || k == ir::ValKind::Func || k == ir::ValKind::Extern);
+}
+
+static bool IntType(ir::Module *m, u32 ty, u32 *bits)
+{
+    ir::Type t = m->types[ty];
+    if (t.kind != ir::TypeKind::Int) return false;
+    *bits = t.bits;
+    return true;
+}
+
+static bool Scalar(ir::Module *m, u32 ty)
+{
+    ir::Type t = m->types[ty];
+    return (t.kind == ir::TypeKind::Int && t.bits <= 64) || t.kind == ir::TypeKind::Pointer
+        || t.kind == ir::TypeKind::Bool;
+}
+
+// slots.rs's replace_uses: like ApplyRepl, but a Store takes a replaced
+// value unless that is a constant (which has no width of its own).
+static void ReplaceUses(ir::Function *f, Repl *r)
+{
+    if (!r->some) return;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op == ir::Op::Store) {
+                instrs[i].b = Follow(f, r, in.b);
+                ir::Val v = Follow(f, r, in.a);
+                if (!IsConstVal(v)) instrs[i].a = v;
+                continue;
+            }
+            instrs[i].a = Follow(f, r, in.a);
+            instrs[i].b = Follow(f, r, in.b);
+            instrs[i].c = Follow(f, r, in.c);
+            for (u32 j = 0; j < in.args.count; j++)
+                f->operands[in.args.first + j] = Follow(f, r, f->operands[in.args.first + j]);
+            if (in.op == ir::Op::InlineAsm) {
+                ir::Asm a = f->asms[(u32)in.imm];
+                for (u32 j = 0; j < a.outputs.count; j++)
+                    f->asm_operands[a.outputs.first + j].v = Follow(f, r, f->asm_operands[a.outputs.first + j].v);
+                for (u32 j = 0; j < a.args.count; j++)
+                    f->asm_operands[a.args.first + j].v = Follow(f, r, f->asm_operands[a.args.first + j].v);
+            }
+        }
+        ir::TermKind k = f->blocks[b].term.kind;
+        if (k == ir::TermKind::Ret || k == ir::TermKind::CondJump || k == ir::TermKind::Switch)
+            f->blocks[b].term.v = Follow(f, r, f->blocks[b].term.v);
+    }
+}
+
+// `v`, or what replaces it, at most 64 steps on.
+static ir::Val Follow(ir::Function *f, Repl *r, ir::Val v)
+{
+    for (u32 n = 0; n < 64 && v.kind == ir::ValKind::Local; n++) {
+        u32 i = ir::ValIndex(f, v.id);
+        if (i == ir::NO_INDEX || !r->has[i]) break;
+        v = r->to[i];
+    }
+    return v;
+}
+
+// Marks in `used` every local an instruction or terminator uses.
+static list<bool> UsedLocals(ir::Function *f)
+{
+    list<bool> used;
+    u32 n = ir::ValCount(f);
+    for (u32 i = 0; i < n; i++) used.add(false);
+    ir::MarkUsed(f, &used);
+    return used;
+}
+
+// ── Control flow ────────────────────────────────────────────────────────────
+
+// Block indexes reachable from the entry, in reverse post-order (slots.rs's
+// walk: a block's successors are taken last first).
+static list<u32> Rpo(ir::Function *f, dict<u32, u32> *index)
+{
+    usize nb = f->blocks.size;
+    list<bool> seen;
+    for (usize i = 0; i < nb; i++) seen.add(false);
+    list<u32> post;
+    list<u32> frame_block;   // the walk's stack: a block, and where its
+    list<usize> frame_at;    // successors left start in `rest`
+    list<u32> rest;
+    seen[0] = true;
+    frame_block.add(0);
+    frame_at.add(0);
+    PushSucc(f, index, 0, &rest);
+    while (frame_block.size > 0) {
+        usize top = frame_block.size - 1;
+        if (rest.size > frame_at[top]) {
+            u32 n = rest.pop();
+            if (!seen[n]) {
+                seen[n] = true;
+                frame_block.add(n);
+                frame_at.add(rest.size);
+                PushSucc(f, index, n, &rest);
+            }
+        } else {
+            post.add(frame_block.pop());
+            frame_at.pop();
+        }
+    }
+    list<u32> order;
+    for (usize i = post.size; i > 0; i--) order.add(post[i - 1]);
+    return order;
+}
+
+static void PushSucc(ir::Function *f, dict<u32, u32> *index, u32 b, list<u32> *out)
+{
+    list<u32> succ = Successors(f, f->blocks[b].term);
+    for (usize s = 0; s < succ.size; s++) {
+        u32 x = (*index)[succ[s]];
+        if (x != 0) out->add(x - 1);
+    }
+}
+
+// Immediate dominators by block index (Cooper, Harvey and Kennedy); NO for
+// a block not reached.
+static list<u32> Dominators(ir::Function *f, list<u32> *order, dict<u32, u32> *index)
+{
+    usize nb = f->blocks.size;
+    // Predecessors, flat: pred_of[k] for each edge into block pred_to[k].
+    list<u32> pred_first;
+    list<u32> preds;
+    {
+        list<u32> count;
+        for (usize i = 0; i <= nb; i++) count.add(0);
+        list<u32> from;
+        list<u32> to;
+        for (usize k = 0; k < order->size; k++) {
+            u32 i = (*order)[k];
+            list<u32> succ = Successors(f, f->blocks[i].term);
+            for (usize s = 0; s < succ.size; s++) {
+                u32 x = (*index)[succ[s]];
+                if (x == 0) continue;
+                from.add(i);
+                to.add(x - 1);
+                count[x - 1] += 1;
+            }
+        }
+        u32 sum = 0;
+        for (usize i = 0; i <= nb; i++) {
+            pred_first.add(sum);
+            if (i < nb) sum += count[i];
+        }
+        list<u32> fill;
+        for (usize i = 0; i < nb; i++) fill.add(pred_first[i]);
+        for (usize k = 0; k < sum; k++) preds.add(0);
+        for (usize k = 0; k < from.size; k++) {
+            preds[fill[to[k]]] = from[k];
+            fill[to[k]] += 1;
+        }
+    }
+    list<u32> pos;
+    list<u32> idom;
+    for (usize i = 0; i < nb; i++) {
+        pos.add(NO);
+        idom.add(NO);
+    }
+    for (usize k = 0; k < order->size; k++) pos[(*order)[k]] = (u32)k;
+    idom[(*order)[0]] = (*order)[0];
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (usize k = 1; k < order->size; k++) {
+            u32 b = (*order)[k];
+            u32 nw = NO;
+            for (u32 j = pred_first[b]; j < pred_first[b + 1]; j++) {
+                u32 p = preds[j];
+                if (idom[p] == NO) continue;
+                if (nw == NO) {
+                    nw = p;
+                    continue;
+                }
+                u32 a = nw;
+                u32 c = p;
+                while (a != c) {
+                    while (pos[a] > pos[c]) a = idom[a];
+                    while (pos[c] > pos[a]) c = idom[c];
+                }
+                nw = a;
+            }
+            if (nw != NO && idom[b] != nw) {
+                idom[b] = nw;
+                changed = true;
+            }
+        }
+    }
+    return idom;
+}
+
+static bool Dominates(list<u32> *idom, u32 a, u32 b)
+{
+    while (true) {
+        if (a == b) return true;
+        u32 p = (*idom)[b];
+        if (p == NO || p == b) return false;
+        b = p;
+    }
+}
+
+// ── Slots stored once ───────────────────────────────────────────────────────
+
+// The kind of a value's type, where an instruction states one: 0 unknown,
+// 1 an integer (of `bits`), 2 a pointer, 3 a bool, 4 another type.
+private struct ValueTypes {
+    list<u8> kind;
+    list<u32> bits;
+};
+
+static void SetType(ir::Module *m, ir::Function *f, ValueTypes *vt, u32 id, u32 ty)
+{
+    u32 x = ir::ValIndex(f, id);
+    if (x == ir::NO_INDEX) return;
+    ir::Type t = m->types[ty];
+    u8 k = 4;
+    if (t.kind == ir::TypeKind::Int) k = 1;
+    else if (t.kind == ir::TypeKind::Pointer) k = 2;
+    else if (t.kind == ir::TypeKind::Bool) k = 3;
+    vt->kind[x] = k;
+    vt->bits[x] = t.bits;
+}
+
+static ValueTypes TypesOf(ir::Module *m, ir::Function *f)
+{
+    ValueTypes vt;
+    u32 n = ir::ValCount(f);
+    for (u32 i = 0; i < n; i++) {
+        vt.kind.add(0);
+        vt.bits.add(0);
+    }
+    for (usize i = 0; i < f->params.size; i++) SetType(m, f, &vt, ir::PARAM_VAL_BASE + (u32)i, f->params[i].ty);
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            ir::Op o = in.op;
+            if (o == ir::Op::Alloca) {
+                u32 x = ir::ValIndex(f, in.dest);
+                if (x != ir::NO_INDEX) vt.kind[x] = 2;
+            } else if (o == ir::Op::Load || o == ir::Op::BinOp || o == ir::Op::UnaryOp || o == ir::Op::Select
+                       || o == ir::Op::Cast || o == ir::Op::GetFieldPtr
+                       || (o == ir::Op::Call && (in.flags & ir::HAS_DEST) != 0)) {
+                SetType(m, f, &vt, in.dest, in.ty);
+            }
+        }
+    }
+    return vt;
+}
+
+// `v` can stand in for a load of type `ty`: the store didn't reinterpret it
+// (`__builtin_signbit` reads a double through a u64 slot).
+static bool SameKind(ir::Module *m, ir::Function *f, ValueTypes *vt, ir::Val v, u32 ty)
+{
+    ir::Type t = m->types[ty];
+    ir::ValKind k = v.kind;
+    if (k == ir::ValKind::Int || k == ir::ValKind::UInt)
+        return t.kind == ir::TypeKind::Int || t.kind == ir::TypeKind::Bool;
+    if (k == ir::ValKind::Null || k == ir::ValKind::Global || k == ir::ValKind::Func || k == ir::ValKind::Extern)
+        return t.kind == ir::TypeKind::Pointer;
+    if (k != ir::ValKind::Local) return false;
+    u32 x = ir::ValIndex(f, v.id);
+    if (x == ir::NO_INDEX) return false;
+    u8 vk = vt->kind[x];
+    if (vk == 1 && t.kind == ir::TypeKind::Int) return vt->bits[x] == t.bits;
+    return (vk == 2 && t.kind == ir::TypeKind::Pointer) || (vk == 3 && t.kind == ir::TypeKind::Bool);
+}
+
+static list<bool> VolatileSlots(ir::Function *f)
+{
+    list<bool> vol;
+    u32 n = ir::ValCount(f);
+    for (u32 i = 0; i < n; i++) vol.add(false);
+    for (usize i = 0; i < f->volatile_slots.size; i++) {
+        u32 x = ir::ValIndex(f, f->volatile_slots[i]);
+        if (x != ir::NO_INDEX) vol[x] = true;
+    }
+    return vol;
+}
+
+// The slot index of local operand `v` when it is a tracked slot, else NO.
+static u32 SlotIx(ir::Function *f, list<bool> *is_slot, ir::Val v)
+{
+    if (v.kind != ir::ValKind::Local) return NO;
+    u32 x = ir::ValIndex(f, v.id);
+    return x != ir::NO_INDEX && (*is_slot)[x] ? x : NO;
+}
+
+// Slots stored once before every load become that value; slots no load
+// reads lose their stores.
+static bool ForwardStored(ir::Module *m, ir::Function *f)
+{
+    u32 n = ir::ValCount(f);
+    list<bool> vol = VolatileSlots(f);
+    list<bool> is_slot;
+    list<bool> escaped;
+    list<u32> slot_ty;
+    list<u32> nstores;
+    list<u32> st_block;
+    list<u32> st_index;
+    list<ir::Val> st_val;
+    list<u32> nloads;
+    ir::Val none;
+    for (u32 i = 0; i < n; i++) {
+        is_slot.add(false);
+        escaped.add(false);
+        slot_ty.add(0);
+        nstores.add(0);
+        st_block.add(0);
+        st_index.add(0);
+        st_val.add(none);
+        nloads.add(0);
+    }
+    bool any_slot = false;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op != ir::Op::Alloca || !Scalar(m, in.ty)) continue;
+            u32 x = ir::ValIndex(f, in.dest);
+            if (x == ir::NO_INDEX || vol[x]) continue;
+            is_slot[x] = true;
+            slot_ty[x] = in.ty;
+            any_slot = true;
+        }
+    }
+    if (!any_slot) return false;
+    // The loads, in order: their slot, block, index and value.
+    list<u32> ld_slot;
+    list<u32> ld_block;
+    list<u32> ld_index;
+    list<u32> ld_dest;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            u32 p = SlotIx(f, &is_slot, in.a);
+            if (in.op == ir::Op::Load && p != NO) {
+                if (slot_ty[p] != in.ty) escaped[p] = true;
+                nloads[p] += 1;
+                ld_slot.add(p);
+                ld_block.add((u32)b);
+                ld_index.add((u32)i);
+                ld_dest.add(in.dest);
+                continue;
+            }
+            p = SlotIx(f, &is_slot, in.b);
+            if (in.op == ir::Op::Store && p != NO) {
+                u32 v = SlotIx(f, &is_slot, in.a);
+                if (v != NO) escaped[v] = true;
+                if (nstores[p] == 0) {
+                    st_block[p] = (u32)b;
+                    st_index[p] = (u32)i;
+                    st_val[p] = in.a;
+                }
+                nstores[p] += 1;
+                continue;
+            }
+            list<ir::Val> ops;
+            ir::Operands(f, in, &ops);
+            for (usize j = 0; j < ops.size; j++) {
+                u32 s = SlotIx(f, &is_slot, ops[j]);
+                if (s != NO) escaped[s] = true;
+            }
+        }
+        u32 s = SlotIx(f, &is_slot, ir::TermOperand(f->blocks[b].term));
+        if (s != NO) escaped[s] = true;
+    }
+    dict<u32, u32> index = BlockIndex(f);
+    list<u32> order = Rpo(f, &index);
+    list<u32> idom = Dominators(f, &order, &index);
+    ValueTypes vt = TypesOf(m, f);
+    // The back end emits blocks in list order and knows a value from its
+    // definition on, so a use may not move to a block listed before it.
+    list<u32> def_block;
+    for (u32 i = 0; i < n; i++) def_block.add(NO);
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            if (!ir::HasDest(instrs[i])) continue;
+            u32 x = ir::ValIndex(f, instrs[i].dest);
+            if (x != ir::NO_INDEX) def_block[x] = (u32)b;
+        }
+    }
+    // Which slots go, and which of them forward their one store.
+    list<bool> gone;
+    list<bool> fwd;
+    for (u32 i = 0; i < n; i++) {
+        bool ok = is_slot[i] && !escaped[i];
+        gone.add(ok && nloads[i] == 0);
+        fwd.add(ok && nloads[i] > 0 && nstores[i] == 1 && SameKind(m, f, &vt, st_val[i], slot_ty[i]));
+    }
+    for (usize k = 0; k < ld_slot.size; k++) {
+        u32 p = ld_slot[k];
+        if (!fwd[p]) continue;
+        u32 lb = ld_block[k];
+        u32 def = NO;
+        if (st_val[p].kind == ir::ValKind::Local) {
+            u32 x = ir::ValIndex(f, st_val[p].id);
+            if (x != ir::NO_INDEX) def = def_block[x];
+        }
+        bool before = lb == st_block[p] ? st_index[p] < ld_index[k] : Dominates(&idom, st_block[p], lb);
+        if (!((def == NO || def <= lb) && before)) fwd[p] = false;
+    }
+    Repl r = NewRepl(f);
+    list<bool> dead_load;
+    for (u32 i = 0; i < n; i++) dead_load.add(false);
+    bool some_gone = false;
+    for (u32 i = 0; i < n; i++) {
+        if (fwd[i]) gone[i] = true;
+        if (gone[i]) some_gone = true;
+    }
+    for (usize k = 0; k < ld_slot.size; k++) {
+        u32 p = ld_slot[k];
+        if (!fwd[p]) continue;
+        SetRepl(f, &r, ld_dest[k], st_val[p]);
+        u32 x = ir::ValIndex(f, ld_dest[k]);
+        if (x != ir::NO_INDEX) dead_load[x] = true;
+    }
+    if (!some_gone && !r.some) return false;
+    ReplaceUses(f, &r);
+    // A constant stays stored where a Store needed its width: such a load lives.
+    list<bool> still = UsedLocals(f);
+    list<bool> kept;
+    for (u32 i = 0; i < n; i++) kept.add(false);
+    for (usize k = 0; k < ld_slot.size; k++) {
+        u32 p = ld_slot[k];
+        u32 x = ir::ValIndex(f, ld_dest[k]);
+        if (gone[p] && x != ir::NO_INDEX && still[x]) kept[p] = true;
+    }
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        list<ir::Instr> out;
+        bool dropped = false;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            bool drop = false;
+            if (in.op == ir::Op::Load) {
+                u32 p = SlotIx(f, &is_slot, in.a);
+                u32 d = ir::ValIndex(f, in.dest);
+                bool dl = d != ir::NO_INDEX && dead_load[d];
+                if (p != NO && gone[p] && !kept[p] && dl) drop = true;
+                else if (dl && !still[d]) drop = true;
+            } else if (in.op == ir::Op::Store) {
+                u32 p = SlotIx(f, &is_slot, in.b);
+                drop = p != NO && gone[p] && !kept[p];
+            } else if (in.op == ir::Op::DbgVar || in.op == ir::Op::Alloca) {
+                u32 id = in.op == ir::Op::DbgVar ? (u32)in.imm : in.dest;
+                u32 x = ir::ValIndex(f, id);
+                drop = x != ir::NO_INDEX && is_slot[x] && gone[x] && !kept[x];
+            }
+            if (drop) dropped = true;
+            else out.add(in);
+        }
+        if (dropped) f->blocks[b].instrs = out;
+    }
+    return true;
+}
+
+// ── Value sets ──────────────────────────────────────────────────────────────
+
+// A location: slot `slot` (a value id) at byte `off`, as a dict key.
+static u64 LocKey(u32 slot, u64 off)
+{
+    return ((u64)slot << 32) | (off & 0xFFFFFFFF);
+}
+
+// The slots whose every use is a load, store or memset at a known offset,
+// and the integer locations in them.
+private struct Tracked {
+    list<bool> ptr_has;      // by ir::ValIndex: a pointer into a slot
+    list<u32> ptr_slot;
+    list<u64> ptr_off;
+    list<u32> ptr_ty;        // what it points at
+    dict<u64, u32> locs;     // LocKey → location number + 1
+    list<u32> loc_bits;
+    list<u32> loc_slot;
+    list<u64> loc_off;
+    list<bool> has_const;    // constant_defs, by ir::ValIndex
+    list<i64> consts;
+};
+
+static void SortU64(list<u64> *l)
+{
+    usize n = l->size;
+    if (n < 2) return;
+    list<u64> tmp;
+    for (usize i = 0; i < n; i++) tmp.add(0);
+    for (usize w = 1; w < n; w *= 2) {
+        for (usize lo = 0; lo < n; lo += 2 * w) {
+            usize mid = lo + w < n ? lo + w : n;
+            usize hi = lo + 2 * w < n ? lo + 2 * w : n;
+            usize a = lo;
+            usize b = mid;
+            for (usize k = lo; k < hi; k++) {
+                if (a < mid && (b >= hi || (*l)[a] <= (*l)[b])) tmp[k] = (*l)[a++];
+                else tmp[k] = (*l)[b++];
+            }
+        }
+        for (usize k = 0; k < n; k++) (*l)[k] = tmp[k];
+    }
+}
+
+// Integer constants in value form: a constant cast to a type.
+static void ConstantDefs(ir::Module *m, ir::Function *f, list<bool> *has, list<i64> *val)
+{
+    u32 n = ir::ValCount(f);
+    for (u32 i = 0; i < n; i++) {
+        has->add(false);
+        val->add(0);
+    }
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op != ir::Op::Cast) continue;
+            if (in.sub != ir::CAST_BITCAST && in.sub != ir::CAST_ZEXT && in.sub != ir::CAST_SEXT) continue;
+            ir::Type t = m->types[in.ty];
+            if (t.kind != ir::TypeKind::Int || t.bits > 64) continue;
+            i64 c;
+            bool known = ConstInt(in.a, &c);
+            if (!known && in.a.kind == ir::ValKind::Local) {
+                u32 x = ir::ValIndex(f, in.a.id);
+                if (x != ir::NO_INDEX && (*has)[x]) {
+                    c = (*val)[x];
+                    known = true;
+                }
+            }
+            // Without the source width, only a non-negative value
+            // zero-extends to itself.
+            if (!known || (in.sub == ir::CAST_ZEXT && c < 0)) continue;
+            i64 v = Norm(c, t.bits);
+            u32 d = ir::ValIndex(f, in.dest);
+            if (d == ir::NO_INDEX) continue;
+            (*has)[d] = true;
+            (*val)[d] = t.is_signed ? SignExtend(v, t.bits) : v;
+        }
+    }
+}
+
+// The location (and pointee) a pointer operand reaches: its ValIndex, or NO.
+static u32 PtrOf(ir::Function *f, Tracked *t, ir::Val v)
+{
+    if (v.kind != ir::ValKind::Local) return NO;
+    u32 x = ir::ValIndex(f, v.id);
+    return x != ir::NO_INDEX && t->ptr_has[x] ? x : NO;
+}
+
+static void MarkBad(ir::Function *f, Tracked *t, list<bool> *bad, ir::Val v)
+{
+    u32 p = PtrOf(f, t, v);
+    if (p == NO) return;
+    u32 s = ir::ValIndex(f, t->ptr_slot[p]);
+    if (s != ir::NO_INDEX) (*bad)[s] = true;
+}
+
+static bool TrackedLocs(ir::Module *m, ir::Function *f, Tracked *t)
+{
+    u32 n = ir::ValCount(f);
+    list<bool> vol = VolatileSlots(f);
+    for (u32 i = 0; i < n; i++) {
+        t->ptr_has.add(false);
+        t->ptr_slot.add(0);
+        t->ptr_off.add(0);
+        t->ptr_ty.add(0);
+    }
+    u32 count = 0;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op != ir::Op::Alloca) continue;
+            u32 x = ir::ValIndex(f, in.dest);
+            if (x == ir::NO_INDEX || vol[x]) continue;
+            if (!t->ptr_has[x]) count++;
+            t->ptr_has[x] = true;
+            t->ptr_slot[x] = in.dest;
+            t->ptr_off[x] = 0;
+            t->ptr_ty[x] = in.ty;
+        }
+    }
+    if (count == 0) return false;
+    for (u32 round = 0; round < 4; round++) {
+        u32 before = count;
+        for (usize b = 0; b < f->blocks.size; b++) {
+            list<ir::Instr> instrs = f->blocks[b].instrs;
+            for (usize i = 0; i < instrs.size; i++) {
+                ir::Instr in = instrs[i];
+                bool gfp = in.op == ir::Op::GetFieldPtr;
+                if (!gfp && !(in.op == ir::Op::Cast && in.sub == ir::CAST_BITCAST)) continue;
+                u32 p = PtrOf(f, t, in.a);
+                ir::Type rt = m->types[in.ty];
+                if (p == NO || rt.kind != ir::TypeKind::Pointer) continue;
+                u32 d = ir::ValIndex(f, in.dest);
+                if (d == ir::NO_INDEX) continue;
+                if (!t->ptr_has[d]) count++;
+                t->ptr_has[d] = true;
+                t->ptr_slot[d] = t->ptr_slot[p];
+                t->ptr_off[d] = t->ptr_off[p] + (gfp ? in.imm2 : 0);
+                t->ptr_ty[d] = rt.elem;
+            }
+        }
+        if (count == before) break;
+    }
+    list<bool> bad;
+    for (u32 i = 0; i < n; i++) bad.add(false);
+    // The accesses: (slot index << 40) | (offset << 8) | size, sorted below.
+    list<u64> access;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op == ir::Op::Load) {
+                u32 p = PtrOf(f, t, in.a);
+                if (p == NO) continue;
+                u32 s = ir::ValIndex(f, t->ptr_slot[p]);
+                if (Scalar(m, in.ty)) access.add(((u64)s << 40) | (t->ptr_off[p] << 8) | ir::SizeOf(m, in.ty));
+                else bad[s] = true;
+            } else if (in.op == ir::Op::Store) {
+                MarkBad(f, t, &bad, in.a);
+                u32 p = PtrOf(f, t, in.b);
+                if (p == NO) continue;
+                u32 s = ir::ValIndex(f, t->ptr_slot[p]);
+                u32 pt = t->ptr_ty[p];
+                if (Scalar(m, pt)) access.add(((u64)s << 40) | (t->ptr_off[p] << 8) | ir::SizeOf(m, pt));
+                else bad[s] = true;
+            } else if (in.op == ir::Op::MemSet) {
+                MarkBad(f, t, &bad, in.b);
+            } else {
+                bool moved = (in.op == ir::Op::GetFieldPtr || (in.op == ir::Op::Cast && in.sub == ir::CAST_BITCAST))
+                    && PtrOf(f, t, in.a) != NO;
+                if (moved) {
+                    u32 d = ir::ValIndex(f, in.dest);
+                    if (d != ir::NO_INDEX && t->ptr_has[d]) continue;
+                }
+                list<ir::Val> ops;
+                ir::Operands(f, in, &ops);
+                for (usize j = 0; j < ops.size; j++) MarkBad(f, t, &bad, ops[j]);
+            }
+        }
+        MarkBad(f, t, &bad, ir::TermOperand(f->blocks[b].term));
+    }
+    // Accesses at one offset all have one width, and different offsets
+    // don't overlap.
+    SortU64(&access);
+    for (usize k = 1; k < access.size; k++) {
+        u64 a = access[k - 1];
+        u64 c = access[k];
+        if (a == c || (a >> 40) != (c >> 40)) continue;
+        if (((a >> 8) & 0xFFFFFFFF) + (a & 0xFF) > ((c >> 8) & 0xFFFFFFFF)) bad[(u32)(a >> 40)] = true;
+    }
+    // Only a location some constant reaches can be narrowed: one written
+    // with a constant, by a memset, or copied from another slot.
+    ConstantDefs(m, f, &t->has_const, &t->consts);
+    dict<u64, u32> seeded;
+    list<bool> zeroed;
+    list<bool> copied;
+    for (u32 i = 0; i < n; i++) {
+        zeroed.add(false);
+        copied.add(false);
+    }
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op == ir::Op::Store) {
+                u32 p = PtrOf(f, t, in.b);
+                if (p == NO) continue;
+                i64 c;
+                bool known = ConstInt(in.a, &c);
+                if (!known && in.a.kind == ir::ValKind::Local) {
+                    u32 x = ir::ValIndex(f, in.a.id);
+                    known = x != ir::NO_INDEX && (t->has_const[x] || copied[x]);
+                }
+                if (known) seeded[LocKey(t->ptr_slot[p], t->ptr_off[p])] = 1;
+            } else if (in.op == ir::Op::Load) {
+                if (PtrOf(f, t, in.a) == NO) continue;
+                u32 d = ir::ValIndex(f, in.dest);
+                if (d != ir::NO_INDEX) copied[d] = true;
+            } else if (in.op == ir::Op::Cast && in.sub == ir::CAST_BITCAST && in.a.kind == ir::ValKind::Local) {
+                u32 x = ir::ValIndex(f, in.a.id);
+                u32 d = ir::ValIndex(f, in.dest);
+                if (x != ir::NO_INDEX && copied[x] && d != ir::NO_INDEX) copied[d] = true;
+            } else if (in.op == ir::Op::MemSet) {
+                u32 p = PtrOf(f, t, in.a);
+                if (p == NO) continue;
+                u32 s = ir::ValIndex(f, t->ptr_slot[p]);
+                if (s != ir::NO_INDEX) zeroed[s] = true;
+            }
+        }
+    }
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            u32 bits;
+            if (in.op != ir::Op::Load || !IntType(m, in.ty, &bits)) continue;
+            u32 p = PtrOf(f, t, in.a);
+            if (p == NO) continue;
+            u32 s = ir::ValIndex(f, t->ptr_slot[p]);
+            u64 key = LocKey(t->ptr_slot[p], t->ptr_off[p]);
+            if (bad[s] || bits > 64 || t->locs[key] != 0) continue;
+            if (seeded[key] == 0 && !zeroed[s]) continue;
+            t->loc_bits.add(bits);
+            t->loc_slot.add(t->ptr_slot[p]);
+            t->loc_off.add(t->ptr_off[p]);
+            t->locs[key] = (u32)t->loc_bits.size;
+        }
+    }
+    u64 work = (u64)t->loc_bits.size * (u64)f->blocks.size;
+    return t->loc_bits.size > 0 && work <= MAX_WORK;
+}
+
+// The location operand `v` points at, or NO.
+static u32 LocOf(ir::Function *f, Tracked *t, ir::Val v)
+{
+    u32 p = PtrOf(f, t, v);
+    if (p == NO) return NO;
+    u32 l = t->locs[LocKey(t->ptr_slot[p], t->ptr_off[p])];
+    return l == 0 ? NO : l - 1;
+}
+
+static bool Constant(ir::Function *f, Tracked *t, ir::Val v, i64 *out)
+{
+    if (ConstInt(v, out)) return true;
+    if (v.kind != ir::ValKind::Local) return false;
+    u32 x = ir::ValIndex(f, v.id);
+    if (x == ir::NO_INDEX || !t->has_const[x]) return false;
+    *out = t->consts[x];
+    return true;
+}
+
+// What a block knows as it goes: which values are a location's copy, and
+// which conditions test one (location, == or !=, against k). By
+// ir::ValIndex; `*_keys` lists the entries set, to clear them.
+private struct Known {
+    list<u32> copy_loc;
+    list<u32> copy_keys;
+    list<u32> cond_loc;
+    list<bool> cond_eq;
+    list<i64> cond_k;
+    list<u32> cond_keys;
+};
+
+static void ClearKnown(Known *k)
+{
+    for (usize i = 0; i < k->copy_keys.size; i++) k->copy_loc[k->copy_keys[i]] = NO;
+    for (usize i = 0; i < k->cond_keys.size; i++) k->cond_loc[k->cond_keys[i]] = NO;
+    list<u32> a;
+    list<u32> b;
+    k->copy_keys = a;
+    k->cond_keys = b;
+}
+
+static void SetCopy(Known *k, u32 x, u32 loc)
+{
+    if (k->copy_loc[x] == NO) k->copy_keys.add(x);
+    k->copy_loc[x] = loc;
+}
+
+static void SetCond(Known *k, u32 x, u32 loc, bool eq, i64 c)
+{
+    if (k->cond_loc[x] == NO) k->cond_keys.add(x);
+    k->cond_loc[x] = loc;
+    k->cond_eq[x] = eq;
+    k->cond_k[x] = c;
+}
+
+// Location `n` is written: nothing is its copy or tests it any more.
+static void Forget(Known *k, u32 n)
+{
+    list<u32> keep;
+    for (usize i = 0; i < k->copy_keys.size; i++) {
+        u32 x = k->copy_keys[i];
+        if (k->copy_loc[x] == n) k->copy_loc[x] = NO;
+        else keep.add(x);
+    }
+    k->copy_keys = keep;
+    list<u32> keep2;
+    for (usize i = 0; i < k->cond_keys.size; i++) {
+        u32 x = k->cond_keys[i];
+        if (k->cond_loc[x] == n) k->cond_loc[x] = NO;
+        else keep2.add(x);
+    }
+    k->cond_keys = keep2;
+}
+
+static u32 KnownOf(ir::Function *f, list<u32> *map, ir::Val v)
+{
+    if (v.kind != ir::ValKind::Local) return NO;
+    u32 x = ir::ValIndex(f, v.id);
+    return x == ir::NO_INDEX ? NO : (*map)[x];
+}
+
+// The second pass's findings: loads of one possible value, comparisons with
+// one outcome (`repl`).
+static void Visit(ir::Module *m, ir::Function *f, Tracked *t, ir::Instr in, list<Vals> *st, Known *k, Repl *repl)
+{
+    if (in.op == ir::Op::Load) {
+        u32 n = LocOf(f, t, in.a);
+        if (n == NO) return;
+        Vals s = (*st)[n];
+        if (s.n != 1) return;
+        i64 v = s.v[0];
+        ir::Type ty = m->types[in.ty];
+        if (ty.kind == ir::TypeKind::Int && ty.is_signed) v = SignExtend(v, ty.bits);
+        SetRepl(f, repl, in.dest, IntConst(v));
+    } else if (in.op == ir::Op::Cmp) {
+        i64 c;
+        if (in.a.kind != ir::ValKind::Local || !Constant(f, t, in.b, &c)) return;
+        if (in.sub != ir::CMP_IEQ && in.sub != ir::CMP_INE) return;
+        bool eq = in.sub == ir::CMP_IEQ;
+        u32 n = KnownOf(f, &k->copy_loc, in.a);
+        if (n == NO) return;
+        Vals s = (*st)[n];
+        if (s.n < 0) return;
+        u32 bits;
+        if (!IntType(m, in.ty, &bits)) bits = 64;
+        c = Norm(c, bits);
+        bool same;
+        if (!HasVal(&s, c)) same = false;
+        else if (s.n == 1) same = true;
+        else return;
+        SetRepl(f, repl, in.dest, IntConst(same == eq ? 1 : 0));
+    }
+}
+
+// Runs block `bi` from `st`; with `repl`, Visit sees each instruction first.
+static void Transfer(ir::Module *m, ir::Function *f, Tracked *t, u32 bi, list<Vals> *st, Known *k, Repl *repl)
+{
+    ClearKnown(k);
+    list<ir::Instr> instrs = f->blocks[bi].instrs;
+    for (usize i = 0; i < instrs.size; i++) {
+        ir::Instr in = instrs[i];
+        if (repl != NULL) Visit(m, f, t, in, st, k, repl);
+        ir::Op o = in.op;
+        if (o == ir::Op::Load) {
+            u32 n = LocOf(f, t, in.a);
+            u32 d = ir::ValIndex(f, in.dest);
+            if (n != NO && d != ir::NO_INDEX) SetCopy(k, d, n);
+        } else if (o == ir::Op::Cast && in.a.kind == ir::ValKind::Local
+                   && (in.sub == ir::CAST_BITCAST || in.sub == ir::CAST_ZEXT)) {
+            u32 d = ir::ValIndex(f, in.dest);
+            if (d == ir::NO_INDEX) continue;
+            if (in.sub == ir::CAST_BITCAST && m->types[in.ty].kind == ir::TypeKind::Int) {
+                u32 n = KnownOf(f, &k->copy_loc, in.a);
+                if (n != NO) SetCopy(k, d, n);
+            } else {
+                u32 x = ir::ValIndex(f, in.a.id);
+                if (x != ir::NO_INDEX && k->cond_loc[x] != NO)
+                    SetCond(k, d, k->cond_loc[x], k->cond_eq[x], k->cond_k[x]);
+            }
+        } else if (o == ir::Op::Cmp) {
+            i64 c;
+            if (in.a.kind != ir::ValKind::Local || !Constant(f, t, in.b, &c)) continue;
+            if (in.sub != ir::CMP_IEQ && in.sub != ir::CMP_INE) continue;
+            bool eq = in.sub == ir::CMP_IEQ;
+            u32 d = ir::ValIndex(f, in.dest);
+            u32 x = ir::ValIndex(f, in.a.id);
+            if (d == ir::NO_INDEX || x == ir::NO_INDEX) continue;
+            if (k->copy_loc[x] != NO) {
+                u32 bits;
+                if (!IntType(m, in.ty, &bits)) bits = 64;
+                SetCond(k, d, k->copy_loc[x], eq, Norm(c, bits));
+            } else if (k->cond_loc[x] != NO && c == 0) {
+                SetCond(k, d, k->cond_loc[x], eq ? !k->cond_eq[x] : k->cond_eq[x], k->cond_k[x]);
+            }
+        } else if (o == ir::Op::Store) {
+            u32 n = LocOf(f, t, in.b);
+            if (n == NO) continue;
+            u32 bits = t->loc_bits[n];
+            i64 c;
+            u32 from = KnownOf(f, &k->copy_loc, in.a);
+            // A value just read from another location holds what that holds.
+            if (Constant(f, t, in.a, &c)) (*st)[n] = OneVal(Norm(c, bits));
+            else if (from != NO && t->loc_bits[from] == bits) (*st)[n] = (*st)[from];
+            else (*st)[n] = AnyVals();
+            Forget(k, n);
+        } else if (o == ir::Op::MemSet) {
+            u32 p = PtrOf(f, t, in.a);
+            if (p == NO) continue;
+            i64 c;
+            bool zero = Constant(f, t, in.b, &c) && c == 0;
+            u32 slot = t->ptr_slot[p];
+            u64 lo = t->ptr_off[p];
+            for (usize n = 0; n < t->loc_bits.size; n++) {
+                if (t->loc_slot[n] != slot || t->loc_off[n] < lo || t->loc_off[n] >= lo + in.imm) continue;
+                (*st)[n] = zero ? OneVal(0) : AnyVals();
+                Forget(k, (u32)n);
+            }
+        }
+    }
+}
+
+// The entry states of the blocks, flat: block b's location n is at
+// b * nlocs + n.
+private struct Entries {
+    list<Vals> vals;
+    list<bool> has;
+    usize nlocs;
+};
+
+// The state `st` (with location `n` as `v`, unless n is NO) flowing into
+// block id `to`; whether that changed what the block knows.
+static bool Flow(Entries *e, dict<u32, u32> *index, u32 to, list<Vals> *st, u32 n, Vals v)
+{
+    u32 x = (*index)[to];
+    if (x == 0) return false;
+    usize si = x - 1;
+    usize base = si * e->nlocs;
+    if (!e->has[si]) {
+        e->has[si] = true;
+        for (usize i = 0; i < e->nlocs; i++) e->vals[base + i] = i == n ? v : (*st)[i];
+        return true;
+    }
+    bool changed = false;
+    for (usize i = 0; i < e->nlocs; i++) {
+        Vals from = i == n ? v : (*st)[i];
+        Vals into = e->vals[base + i];
+        if (JoinVals(&into, from)) {
+            e->vals[base + i] = into;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// The edges out of block `bi`, each narrowed by what its branch tests; a
+// successor that can't be reached from it gets nothing.
+static bool Edges(ir::Function *f, Tracked *t, Entries *e, dict<u32, u32> *index, u32 bi, list<Vals> *st, Known *k)
+{
+    ir::Terminator term = f->blocks[bi].term;
+    bool changed = false;
+    Vals none;
+    if (term.kind == ir::TermKind::Jump) {
+        if (Flow(e, index, term.a, st, NO, none)) changed = true;
+    } else if (term.kind == ir::TermKind::CondJump) {
+        u32 n = KnownOf(f, &k->cond_loc, term.v);
+        if (n != NO) {
+            u32 x = ir::ValIndex(f, term.v.id);
+            bool eq = k->cond_eq[x];
+            i64 c = k->cond_k[x];
+            Vals v;
+            if (Narrow((*st)[n], c, eq, &v) && Flow(e, index, term.a, st, n, v)) changed = true;
+            if (Narrow((*st)[n], c, !eq, &v) && Flow(e, index, term.b, st, n, v)) changed = true;
+        } else {
+            if (Flow(e, index, term.a, st, NO, none)) changed = true;
+            if (Flow(e, index, term.b, st, NO, none)) changed = true;
+        }
+    } else if (term.kind == ir::TermKind::Switch) {
+        u32 n = KnownOf(f, &k->copy_loc, term.v);
+        if (n != NO) {
+            u32 bits = t->loc_bits[n];
+            Vals rest = (*st)[n];
+            bool has_rest = true;
+            for (u32 j = 0; j < term.arms.count; j++) {
+                ir::Arm arm = f->arms[term.arms.first + j];
+                i64 c = Norm(arm.value, bits);
+                Vals v;
+                if (Narrow((*st)[n], c, true, &v) && Flow(e, index, arm.block, st, n, v)) changed = true;
+                if (has_rest) {
+                    Vals r;
+                    has_rest = Narrow(rest, c, false, &r);
+                    rest = r;
+                }
+            }
+            if (has_rest && Flow(e, index, term.a, st, n, rest)) changed = true;
+        } else {
+            list<u32> succ = Successors(f, term);
+            for (usize s = 0; s < succ.size; s++)
+                if (Flow(e, index, succ[s], st, NO, none)) changed = true;
+        }
+    }
+    return changed;
+}
+
+static list<Vals> BlockState(Entries *e, u32 bi)
+{
+    list<Vals> s;
+    for (usize i = 0; i < e->nlocs; i++) s.add(e->vals[bi * e->nlocs + i]);
+    return s;
+}
+
+// The value-set analysis, then what it proves: loads of one possible value,
+// comparisons with one outcome, switch arms no value reaches.
+static bool NarrowValues(ir::Module *m, ir::Function *f)
+{
+    Tracked t;
+    if (!TrackedLocs(m, f, &t)) return false;
+    dict<u32, u32> index = BlockIndex(f);
+    list<u32> order = Rpo(f, &index);
+    Entries e;
+    e.nlocs = t.loc_bits.size;
+    Vals anything = AnyVals();
+    for (usize b = 0; b < f->blocks.size; b++) {
+        e.has.add(false);
+        for (usize i = 0; i < e.nlocs; i++) e.vals.add(anything);
+    }
+    e.has[0] = true;
+    Known k;
+    u32 n = ir::ValCount(f);
+    for (u32 i = 0; i < n; i++) {
+        k.copy_loc.add(NO);
+        k.cond_loc.add(NO);
+        k.cond_eq.add(false);
+        k.cond_k.add(0);
+    }
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (usize i = 0; i < order.size; i++) {
+            u32 bi = order[i];
+            if (!e.has[bi]) continue;
+            list<Vals> st = BlockState(&e, bi);
+            Transfer(m, f, &t, bi, &st, &k, NULL);
+            if (Edges(f, &t, &e, &index, bi, &st, &k)) changed = true;
+        }
+    }
+    Repl repl = NewRepl(f);
+    bool arms_changed = false;
+    for (usize i = 0; i < order.size; i++) {
+        u32 bi = order[i];
+        if (!e.has[bi]) continue;
+        list<Vals> st = BlockState(&e, bi);
+        Transfer(m, f, &t, bi, &st, &k, &repl);
+        ir::Terminator term = f->blocks[bi].term;
+        if (term.kind != ir::TermKind::Switch) continue;
+        u32 ln = KnownOf(f, &k.copy_loc, term.v);
+        if (ln == NO || st[ln].n < 0) continue;
+        Vals s = st[ln];
+        u32 bits = t.loc_bits[ln];
+        u32 first = (u32)f->arms.size;
+        u32 count = 0;
+        for (u32 j = 0; j < term.arms.count; j++) {
+            ir::Arm arm = f->arms[term.arms.first + j];
+            if (!HasVal(&s, Norm(arm.value, bits))) continue;
+            f->arms.add(arm);
+            count++;
+        }
+        if (count == term.arms.count) continue;
+        f->blocks[bi].term.arms.first = first;
+        f->blocks[bi].term.arms.count = count;
+        arms_changed = true;
+    }
+    bool found = repl.some || arms_changed;
+    ReplaceUses(f, &repl);
+    return found;
+}
+
+// ── Constant parameters ─────────────────────────────────────────────────────
+
+// Calls on each operand Rust's for_each_val gives (no callee, allocator or
+// free function): a defined function used as a value can't be specialized.
+static void Close(list<bool> *open, ir::Val v)
+{
+    if (v.kind == ir::ValKind::Func) (*open)[v.id] = false;
+}
+
+static void CloseOperands(ir::Function *f, ir::Instr in, list<bool> *open)
+{
+    ir::Op o = in.op;
+    if (o != ir::Op::Call) Close(open, in.a);
+    if (o != ir::Op::VlaAlloc && o != ir::Op::DynAlloca && o != ir::Op::VlaFree) Close(open, in.b);
+    Close(open, in.c);
+    for (u32 j = 0; j < in.args.count; j++) Close(open, f->operands[in.args.first + j]);
+    if (o == ir::Op::InlineAsm) {
+        ir::Asm a = f->asms[(u32)in.imm];
+        for (u32 j = 0; j < a.outputs.count; j++) Close(open, f->asm_operands[a.outputs.first + j].v);
+        for (u32 j = 0; j < a.args.count; j++) Close(open, f->asm_operands[a.args.first + j].v);
+    }
+}
+
+// static functions whose every call passes one constant for a parameter
+// (GCC's .constprop): the parameter becomes that constant.
+static bool ConstantParams(ir::Module *m)
+{
+    usize n = m->functions.size;
+    dict<string, u32> used_fn;
+    for (usize i = 0; i < m->used_functions.size; i++) used_fn[m->used_functions[i]] = 1;
+    list<bool> open;
+    bool some_open = false;
+    for (usize i = 0; i < n; i++) {
+        ir::Function f = m->functions[i];
+        bool o = f.linkage == ir::Linkage::Internal && !m->types[f.sig].variadic && f.params.size > 0
+            && f.blocks.size > 0 && f.ctor_kind < 0 && used_fn[f.name] == 0;
+        open.add(o);
+        if (o) some_open = true;
+    }
+    if (!some_open) return false;
+    dict<string, u32> asm_words = ir::AsmNames(m);
+    for (usize i = 0; i < n; i++)
+        if (open[i] && asm_words[m->functions[i].name] != 0) open[i] = false;
+    for (usize g = 0; g < m->globals.size; g++) {
+        ir::Val init = m->globals[g].init;
+        if (init.kind != ir::ValKind::Aggregate) continue;
+        ir::Range rl = m->consts[init.id].relocs;
+        for (u32 j = 0; j < rl.count; j++) {
+            ir::Reloc r = m->relocs[rl.first + j];
+            if (r.kind == ir::ValKind::Func) open[r.target] = false;
+        }
+    }
+    // Per callee, its parameters' arguments so far: 0 none yet, 1 always
+    // seen_val, 2 not one constant.
+    list<u32> seen_first;
+    for (usize i = 0; i < n; i++) seen_first.add(NO);
+    list<u8> seen;
+    list<i64> seen_val;
+    for (usize fi = 0; fi < n; fi++) {
+        ir::Function f = m->functions[fi];
+        list<bool> has_c;
+        list<i64> cval;
+        ConstantDefs(m, &f, &has_c, &cval);
+        for (usize b = 0; b < f.blocks.size; b++) {
+            list<ir::Instr> instrs = f.blocks[b].instrs;
+            for (usize i = 0; i < instrs.size; i++) {
+                ir::Instr in = instrs[i];
+                CloseOperands(&f, in, &open);
+                if (in.op != ir::Op::Call || in.a.kind != ir::ValKind::Func || !open[in.a.id]) continue;
+                u32 callee = in.a.id;
+                usize np = m->functions[callee].params.size;
+                if (seen_first[callee] == NO) {
+                    seen_first[callee] = (u32)seen.size;
+                    for (usize p = 0; p < np; p++) {
+                        seen.add(0);
+                        seen_val.add(0);
+                    }
+                }
+                u32 base = seen_first[callee];
+                for (u32 p = 0; p < in.args.count && p < np; p++) {
+                    ir::Val a = f.operands[in.args.first + p];
+                    i64 c;
+                    bool known = ConstInt(a, &c);
+                    if (!known && a.kind == ir::ValKind::Local) {
+                        u32 x = ir::ValIndex(&f, a.id);
+                        if (x != ir::NO_INDEX && has_c[x]) {
+                            c = cval[x];
+                            known = true;
+                        }
+                    }
+                    u8 s = seen[base + p];
+                    if (s == 0) {
+                        seen[base + p] = known ? 1 : 2;
+                        seen_val[base + p] = c;
+                    } else if (s == 1 && !(known && seen_val[base + p] == c)) {
+                        seen[base + p] = 2;
+                    }
+                }
+            }
+            ir::Val t = ir::TermOperand(f.blocks[b].term);
+            if (t.kind == ir::ValKind::Func) open[t.id] = false;
+        }
+    }
+    bool changed = false;
+    for (usize fi = 0; fi < n; fi++) {
+        if (seen_first[fi] == NO || !open[fi]) continue;
+        ir::Function f = m->functions[fi];
+        for (usize p = 0; p < f.params.size; p++) {
+            u32 at = seen_first[fi] + (u32)p;
+            if (seen[at] != 1) continue;
+            if (m->types[f.params[p].ty].kind != ir::TypeKind::Int) continue;
+            u32 sentinel = ir::PARAM_VAL_BASE + (u32)p;
+            bool used = false;
+            for (usize b = 0; !used && b < f.blocks.size; b++) {
+                list<ir::Instr> instrs = f.blocks[b].instrs;
+                for (usize i = 0; !used && i < instrs.size; i++) {
+                    ir::Instr in = instrs[i];
+                    // for_each_val: a Call's callee isn't an operand, and is
+                    // never a local anyway.
+                    used = UsesLocal(&f, in, sentinel);
+                }
+                if (IsLocal(ir::TermOperand(f.blocks[b].term), sentinel)) used = true;
+            }
+            if (!used) continue;
+            u32 d = f.next_val;
+            f.next_val++;
+            Repl r = NewRepl(&f);
+            ir::Val dv;
+            dv.kind = ir::ValKind::Local;
+            dv.id = d;
+            SetRepl(&f, &r, sentinel, dv);
+            ReplaceUses(&f, &r);
+            ir::Instr cast;
+            cast.op = ir::Op::Cast;
+            cast.sub = ir::CAST_BITCAST;
+            cast.dest = d;
+            cast.a = IntConst(seen_val[at]);
+            cast.ty = f.params[p].ty;
+            list<ir::Instr> instrs = f.blocks[0].instrs;
+            list<ir::Instr> withc;
+            withc.add(cast);
+            for (usize i = 0; i < instrs.size; i++) withc.add(instrs[i]);
+            f.blocks[0].instrs = withc;
+            changed = true;
+        }
+        m->functions[fi] = f;
+    }
+    return changed;
+}
+
+// ── The pass ────────────────────────────────────────────────────────────────
+
+static bool ReturnsTwice(ir::Module *m, usize fi)
+{
+    ir::Function f = m->functions[fi];
+    for (usize b = 0; b < f.blocks.size; b++) {
+        list<ir::Instr> instrs = f.blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op != ir::Op::Call || in.a.kind != ir::ValKind::Extern) continue;
+            string name = m->externs[in.a.id].name;
+            if (name == "setjmp" || name == "_setjmp" || name == "__sigsetjmp" || name == "sigsetjmp"
+                || name == "vfork")
+                return true;
+        }
+    }
+    return false;
+}
+
+// slots.rs's run: what runs after the pipeline when dce is on, prune_dead_blocks
+// included. Its result isn't a fixpoint's "changed", so it says nothing.
+private void Slots(ir::Module *m)
+{
+    for (u32 round = 0; round < 4; round++) {
+        list<bool> twice;
+        for (usize i = 0; i < m->functions.size; i++) twice.add(ReturnsTwice(m, i));
+        bool changed = false;
+        for (usize i = 0; i < m->functions.size; i++) {
+            ir::Function f = m->functions[i];
+            if (f.blocks.size == 0 || twice[i]) continue;
+            if (ForwardStored(m, &f)) changed = true;
+            if (NarrowValues(m, &f)) changed = true;
+            m->functions[i] = f;
+        }
+        if (ConstantParams(m)) changed = true;
+        PruneDeadBlocks(m);
+        // Unused now: what kept a table or a call's argument referenced.
+        Dce(m);
+        if (!changed) break;
+    }
+}

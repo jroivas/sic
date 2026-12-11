@@ -344,6 +344,9 @@ when it blocks a part. Some will show up soon:
   method's header as "expected `;` after the member declaration"; and a
   struct closed with `}` alone, followed by `private T f(…)`, takes `private`
   for a variable of the struct type ("expected `;` after the declaration").
+- `*p = l;` with `p` a `list<T> *` does nothing: the caller's list stays
+  empty (`p->field = l` works). A bug in 0.3.x to fix; sic/opt returns
+  lists instead.
 - `list<string> l = s.split(" ");` compiles, but `split` gives a
   `tuple(before, after)` at the first separator: `l.size` is then wrong (3
   for "a b") and reading `l[0]` crashes. Assigning a tuple to a list should

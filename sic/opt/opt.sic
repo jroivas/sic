@@ -25,7 +25,7 @@ static const u32 LOOP_PASSES = 127;   // all but SLOTS
 static const string NAMES = "inline vec-split devirtual ir-fold algebraic dce tree-rec slots";
 
 // The passes written so far: the others run in Rust.
-static const u32 BUILT = INLINE | IR_FOLD | ALGEBRAIC | DCE;
+static const u32 BUILT = INLINE | IR_FOLD | ALGEBRAIC | DCE | SLOTS;
 
 u32 Built() { return BUILT; }
 
@@ -88,9 +88,12 @@ static bool RunPass(ir::Module *m, u32 bit, Config *c, InlineState *st)
     return false;
 }
 
-// What runs after the pipeline when dce is on.
+// What runs after the pipeline when dce is on: prune_dead_blocks, then
+// slots. Its "changed" isn't used.
 static bool RunSlots(ir::Module *m, Config *c)
 {
+    PruneDeadBlocks(m);
+    Slots(m);
     return false;
 }
 

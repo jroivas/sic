@@ -198,6 +198,22 @@ Each step gets its own commit, with the diff clean on what it covers.
    - **diff-opt.sh** now fails when fewer files were compared than the
      corpus has (a run stopped for memory).
 4. **`slots` and `prune_dead_blocks`.**
+   **Done (2026-12-11):** `slots.sic` (slots.rs: stored-once slots, the
+   value-set analysis, constant parameters) and `resolve.sic` (asm_imm.rs's
+   `Resolver`, constant branches, `prune_dead_blocks`; step 5 reuses the
+   `Resolver`). `diff-opt.sh` finds all files the same at `-O0`, `-O2`,
+   `-Os`, `-O2 -march=haswell` and `-O3` (without SQLite). At `-O2` the
+   whole stage is now SIC except `vec-split`, `devirtual` and `tree-rec`.
+   - **test_0662** (an `always_inline` stress test) gives the same IR with
+     all passes in SIC in 2.5 s and 190 MB; Rust's passes take 9.8 s and
+     15.9 GB, its inliner copying the callee at every call. `diff-opt.sh`
+     has `SKIP=regex` to leave such a file out when memory is short.
+   - **A value set** is a struct with an inline `i64 v[16]`, copied by
+     value; a block's entry states are one flat list.
+   - **`ir::AsmNames`** now reads the `InlineAsm` instructions there are,
+     as Rust's `asm_names` does: a removed one's entry stays in
+     `Function.asms` until the module is written.
+   - **SIC gap:** `*p = l` with `p` a `list<T> *` does nothing (PLAN.md).
 5. **`specialize_asm`:** `opt.asm`.
 6. **`vec-split`, `devirtual`, `tree-rec`.**
 7. **Everything:** the suites with `+opt`, SQLite and speed. Then your QEMU

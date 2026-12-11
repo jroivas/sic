@@ -11,8 +11,10 @@
 # objects too. Corpus: tests/*.c and *.sic (with their .flags; the .xfail
 # ones are left out), c-testsuite, and the SQLite amalgamation ($SQLITE_DIR,
 # default ~/install/sqlite; skipped when it is not there). JOBS=N runs N at
-# once (default: the CPUs). KEEP=1 keeps the work directory. On a difference
-# it shows the first one as a diff of the two `--dump-sir` texts, and exits 1.
+# once (default: the CPUs). SKIP=regex leaves out the files it matches
+# (test_0662 needs about 16 GB in Rust at -O2). KEEP=1 keeps the work
+# directory. On a difference it shows the first one as a diff of the two
+# `--dump-sir` texts, and exits 1.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -41,6 +43,10 @@ W="$(mktemp -d)"
     find "$ROOT/c-testsuite/tests/single-exec" -name '*.c' 2>/dev/null | sort | sed 's/$/\t/'
     [ -f "$SQLITE_DIR/sqlite3.c" ] && printf '%s\t-w -I%s\n' "$SQLITE_DIR/sqlite3.c" "$SQLITE_DIR"
 } > "$W/corpus"
+if [ -n "${SKIP:-}" ]; then
+    grep -v -E "$SKIP" "$W/corpus" > "$W/corpus.kept"
+    mv "$W/corpus.kept" "$W/corpus"
+fi
 
 # compare N FILE FLAGS: one entry, a line `same|DIFF|DIFF-RC|DIFF-OBJ N FILE`.
 compare() {

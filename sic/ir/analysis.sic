@@ -38,10 +38,16 @@ dict<string, u32> AsmNames(Module *m)
         AddWords(&names, m->asm_text_helpers[i].b);
     for (usize i = 0; i < m->file_asm.size; i++)
         AddWords(&names, m->file_asm[i]);
+    // The InlineAsm instructions there are: a removed one's entry stays in
+    // Function.asms until the module is written.
     for (usize fi = 0; fi < m->functions.size; fi++) {
         Function f = m->functions[fi];
-        for (usize i = 0; i < f.asms.size; i++)
-            AddWords(&names, m->strings[f.asms[i].template]);
+        for (usize b = 0; b < f.blocks.size; b++) {
+            list<Instr> instrs = f.blocks[b].instrs;
+            for (usize i = 0; i < instrs.size; i++)
+                if (instrs[i].op == Op::InlineAsm)
+                    AddWords(&names, m->strings[f.asms[(u32)instrs[i].imm].template]);
+        }
     }
     return names;
 }
