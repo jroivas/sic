@@ -178,9 +178,11 @@ fn split_function(f: &mut Function) -> bool {
     let split: HashSet<ValId> = rewrite.difference(&bad).copied().collect();
     if split.is_empty() { return false; }
 
-    // The parts of each split slot.
+    // The parts of each split slot, numbered in slot order, not the set's.
+    let mut order: Vec<ValId> = split.iter().copied().collect();
+    order.sort_by_key(|v| v.0);
     let mut parts: HashMap<ValId, Vec<ValId>> = HashMap::default();
-    for &r in &split {
+    for r in order {
         let n = size[&r] / 16;
         parts.insert(r, (0..n).map(|_| f.alloc_val()).collect());
     }
