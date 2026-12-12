@@ -25,8 +25,8 @@ const u32 ASM = 256;      // not a pass: specialize_asm, SpecializeAsm below
 static const u32 LOOP_PASSES = 127;   // all but SLOTS
 static const string NAMES = "inline vec-split devirtual ir-fold algebraic dce tree-rec slots";
 
-// The passes written so far: the others run in Rust.
-static const u32 BUILT = INLINE | IR_FOLD | ALGEBRAIC | DCE | SLOTS | ASM;
+// The passes written: all of them.
+static const u32 BUILT = INLINE | VEC_SPLIT | DEVIRTUAL | IR_FOLD | ALGEBRAIC | DCE | TREE_REC | SLOTS | ASM;
 
 u32 Built() { return BUILT; }
 
@@ -83,6 +83,9 @@ static string Name(u32 bit)
 static bool RunPass(ir::Module *m, u32 bit, Config *c, InlineState *st)
 {
     if (bit == INLINE) return Inline(m, st);
+    if (bit == VEC_SPLIT) return VecSplit(m);
+    if (bit == DEVIRTUAL) return Devirtualize(m);
+    if (bit == TREE_REC) return TreeRec(m);
     if (bit == IR_FOLD) return IrFold(m);
     if (bit == ALGEBRAIC) return Algebraic(m);
     if (bit == DCE) return Dce(m);

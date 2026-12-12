@@ -226,6 +226,20 @@ Each step gets its own commit, with the diff clean on what it covers.
      word; `diff-opt.sh` now compares the messages when both compilers
      fail (`DIFF-ERR`). test_0650 expects it.
 6. **`vec-split`, `devirtual`, `tree-rec`.**
+   **Done (2026-12-12):** `vec_split.sic`, `devirtual.sic` and
+   `tree_rec.sic`; every IR pass is now SIC with `+opt`. `diff-opt.sh`
+   finds all files the same at `-O0`, `-O2`, `-Os`, `-O2 -march=haswell`
+   and `-O3` (without SQLite).
+   - **vec_split.rs** numbered the parts of the split slots in hash-set
+     order; it now goes by slot id (on main and release/0.3.x), which SIC
+     follows.
+   - **New ids** in `vec_split.sic` come from a counter stored into
+     `next_val` at the end: `ir::ValIndex` puts the parameters after
+     `next_val`, so moving it early sends their lookups past the facts.
+   - **SIC gap, again:** devirtual's tables came back empty through
+     `*out = table` (a `list<T> *`); they are appended instead.
+   - **Size:** the SIC part is about 5,400 lines, against the 3,500
+     estimated below.
 7. **Everything:** the suites with `+opt`, SQLite and speed. Then your QEMU
    and kernel builds, and after those `opt` becomes franken's default.
 

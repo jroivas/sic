@@ -1,0 +1,477 @@
+// Devirtualization: sic-opt's ir/devirtual.rs. A CallIndirect through a
+// load from a known table of function pointers (a constant or private global
+// array, or a local array filled with functions) becomes a Switch on the
+// index with a direct Call per entry; any other index traps.
+module opt;
+
+import std;
+import ir;
+
+static bool IsAggregateTy(ir::Module *m, u32 ty)
+{
+    ir::TypeKind k = m->types[ty].kind;
+    return k == ir::TypeKind::Struct || k == ir::TypeKind::Union || k == ir::TypeKind::Array;
+}
+
+static bool IsFuncVal(ir::Val v)
+{
+    return v.kind == ir::ValKind::Func || v.kind == ir::ValKind::Extern;
+}
+
+// The first instruction defining `id` for which `want` holds, as find_def:
+// its block and index.
+static bool FindDef(ir::Function *f, u32 id, ir::Instr *out)
+{
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            if (ir::HasDest(instrs[i]) && instrs[i].dest == id) {
+                *out = instrs[i];
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// The function a stored value is: a function, or a BitCast of one (the
+// first defining instruction that is such a cast).
+static bool StoredFunc(ir::Function *f, ir::Val v, ir::Val *out)
+{
+    if (IsFuncVal(v)) {
+        *out = v;
+        return true;
+    }
+    if (v.kind != ir::ValKind::Local) return false;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (!ir::HasDest(in) || in.dest != v.id) continue;
+            if (in.op == ir::Op::Cast && in.sub == ir::CAST_BITCAST && IsFuncVal(in.a)) {
+                *out = in.a;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool IsGlobal(ir::Val v, u32 g)
+{
+    return v.kind == ir::ValKind::Global && v.id == g;
+}
+
+// Whether instruction `in` uses global `g` as an operand.
+static bool UsesGlobal(ir::Function *f, ir::Instr in, u32 g)
+{
+    list<ir::Val> ops;
+    ir::Operands(f, in, &ops);
+    for (usize j = 0; j < ops.size; j++)
+        if (IsGlobal(ops[j], g)) return true;
+    return false;
+}
+
+// Whether every use of the pointers `ids` (value ids) is as a load's address.
+static bool OnlyLoaded(ir::Function *f, list<u32> *ids)
+{
+    if (ids->size == 0) return true;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op == ir::Op::Load || in.op == ir::Op::LoadReadonly) continue;
+            for (usize k = 0; k < ids->size; k++)
+                if (UsesLocal(f, in, (*ids)[k])) return false;
+        }
+        ir::Val t = ir::TermOperand(f->blocks[b].term);
+        for (usize k = 0; k < ids->size; k++)
+            if (IsLocal(t, (*ids)[k])) return false;
+    }
+    return true;
+}
+
+// Whether global `g` can't be written at run time: const, or internal with
+// no address escaping (every use the base of a GetElemPtr only loaded from,
+// and no other global's initializer pointing at it).
+static bool GlobalTableImmutable(ir::Module *m, u32 g)
+{
+    ir::Global gl = m->globals[g];
+    if (gl.constant) return true;
+    if (gl.linkage != ir::Linkage::Internal && gl.linkage != ir::Linkage::Private) return false;
+    for (usize i = 0; i < m->globals.size; i++) {
+        ir::Val init = m->globals[i].init;
+        if (init.kind != ir::ValKind::Aggregate) continue;
+        ir::Range rl = m->consts[init.id].relocs;
+        for (u32 j = 0; j < rl.count; j++) {
+            ir::Reloc r = m->relocs[rl.first + j];
+            if (r.kind == ir::ValKind::Global && r.target == g) return false;
+        }
+    }
+    for (usize fi = 0; fi < m->functions.size; fi++) {
+        ir::Function f = m->functions[fi];
+        list<u32> derived;
+        for (usize b = 0; b < f.blocks.size; b++) {
+            list<ir::Instr> instrs = f.blocks[b].instrs;
+            for (usize i = 0; i < instrs.size; i++) {
+                ir::Instr in = instrs[i];
+                if (in.op == ir::Op::GetElemPtr && IsGlobal(in.a, g) && !IsGlobal(in.b, g)) {
+                    derived.add(in.dest);
+                    continue;
+                }
+                if (UsesGlobal(&f, in, g)) return false;
+            }
+            if (IsGlobal(ir::TermOperand(f.blocks[b].term), g)) return false;
+        }
+        if (!OnlyLoaded(&f, &derived)) return false;
+    }
+    return true;
+}
+
+// The function pointers of a global table by element index (a None value:
+// a NULL slot). The relocations' offsets give the indexes; every slot not
+// relocated must be zero, and a relocated one has no addend.
+static bool GlobalTable(ir::Module *m, ir::Val init, u64 elem_size, list<ir::Val> *out)
+{
+    if (elem_size != 8 || init.kind != ir::ValKind::Aggregate) return false;
+    ir::Const c = m->consts[init.id];
+    string bytes = c.bytes;
+    if (bytes.size == 0 || bytes.size % 8 != 0) return false;
+    usize n = bytes.size / 8;
+    list<ir::Val> table;
+    ir::Val none;
+    for (usize i = 0; i < n; i++) table.add(none);
+    for (u32 j = 0; j < c.relocs.count; j++) {
+        ir::Reloc r = m->relocs[c.relocs.first + j];
+        if (r.offset % 8 != 0 || r.offset / 8 >= n) return false;
+        if (r.kind != ir::ValKind::Func && r.kind != ir::ValKind::Extern) return false;
+        usize at = (usize)(r.offset / 8);
+        if (table[at].kind != ir::ValKind::None) return false;
+        for (usize k = 0; k < 8; k++)
+            if (bytes.data[r.offset + k] != 0) return false;
+        ir::Val v;
+        v.kind = r.kind;
+        v.id = r.target;
+        table[at] = v;
+    }
+    for (usize i = 0; i < n; i++) {
+        if (table[i].kind != ir::ValKind::None) continue;
+        for (usize k = 0; k < 8; k++)
+            if (bytes.data[i * 8 + k] != 0) return false;
+    }
+    // Not `*out = table`: a list stored through a pointer is lost (PLAN.md).
+    for (usize i = 0; i < table.size; i++) out->add(table[i]);
+    return true;
+}
+
+// Whether local array `a` is only used as a function table: its address
+// only feeds element pointers and a zeroing memset, and an element pointer
+// is only loaded from or has a function stored into it.
+static bool AllocaOnlyTableUses(ir::Function *f, u32 a)
+{
+    list<u32> derived;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            ir::Op o = in.op;
+            if ((o == ir::Op::GetElemPtr || o == ir::Op::GetFieldPtr || o == ir::Op::PtrOffset) && IsLocal(in.a, a)) {
+                derived.add(in.dest);
+                continue;
+            }
+            if (o == ir::Op::MemSet && in.b.kind == ir::ValKind::Int && in.b.bits == 0 && IsLocal(in.a, a)) continue;
+            if (o == ir::Op::Alloca && in.dest == a) continue;
+            if (UsesLocal(f, in, a)) return false;
+        }
+        if (IsLocal(ir::TermOperand(f->blocks[b].term), a)) return false;
+    }
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op == ir::Op::Load || in.op == ir::Op::LoadReadonly) continue;
+            bool into = false;
+            if (in.op == ir::Op::Store && in.b.kind == ir::ValKind::Local)
+                for (usize k = 0; !into && k < derived.size; k++) into = in.b.id == derived[k];
+            if (into) {
+                // Only a known function (possibly through a BitCast).
+                ir::Val fv;
+                if (!StoredFunc(f, in.a, &fv)) return false;
+                continue;
+            }
+            for (usize k = 0; k < derived.size; k++)
+                if (UsesLocal(f, in, derived[k])) return false;
+        }
+        ir::Val t = ir::TermOperand(f->blocks[b].term);
+        for (usize k = 0; k < derived.size; k++)
+            if (IsLocal(t, derived[k])) return false;
+    }
+    return true;
+}
+
+// The element index a store's pointer `ptr` has into local array `a`.
+static bool StoreIndex(ir::Function *f, ir::Val ptr, u32 a, u64 elem_size, i64 *out)
+{
+    if (ptr.kind != ir::ValKind::Local) return false;
+    ir::Instr d;
+    if (!FindDef(f, ptr.id, &d)) return false;
+    ir::Op o = d.op;
+    if (o == ir::Op::GetElemPtr) {
+        if (!IsLocal(d.a, a) || d.b.kind != ir::ValKind::Int) return false;
+        *out = (i64)d.b.bits;
+        return true;
+    }
+    if (o == ir::Op::GetFieldPtr) {
+        if (!IsLocal(d.a, a) || d.imm2 % elem_size != 0) return false;
+        *out = (i64)d.imm2 / (i64)elem_size;
+        return true;
+    }
+    if (o == ir::Op::PtrOffset) {
+        if (!IsLocal(d.a, a) || d.b.kind != ir::ValKind::Int) return false;
+        i64 off = (i64)d.b.bits;
+        if (off < 0 || (u64)off % elem_size != 0) return false;
+        *out = off / (i64)elem_size;
+        return true;
+    }
+    return false;
+}
+
+// The functions stored per element into local array `a`, in index order;
+// every function store of the function must be one, contiguous from 0.
+static bool AllocaTargets(ir::Function *f, u32 a, u64 elem_size, list<ir::Val> *out)
+{
+    list<i64> idx;
+    list<ir::Val> fns;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op != ir::Op::Store) continue;
+            ir::Val fv;
+            if (!StoredFunc(f, in.a, &fv)) continue;
+            i64 k;
+            if (!StoreIndex(f, in.b, a, elem_size, &k)) return false;
+            idx.add(k);
+            fns.add(fv);
+        }
+    }
+    if (idx.size == 0) return false;
+    // Each index 0..n once: a stable sort by index would put them in order.
+    list<ir::Val> table;
+    for (usize want = 0; want < idx.size; want++) {
+        bool found = false;
+        for (usize j = 0; j < idx.size; j++) {
+            if (idx[j] != (i64)want) continue;
+            if (found) return false;
+            table.add(fns[j]);
+            found = true;
+        }
+        if (!found) return false;
+    }
+    // Not `*out = table`: a list stored through a pointer is lost (PLAN.md).
+    for (usize i = 0; i < table.size; i++) out->add(table[i]);
+    return true;
+}
+
+// A function pointer traced back to a known table: its entries and the
+// index value.
+static bool TraceToArray(ir::Module *m, ir::Function *f, ir::Val fptr, list<ir::Val> *targets, ir::Val *disc)
+{
+    if (fptr.kind != ir::ValKind::Local) return false;
+    ir::Instr ld;
+    bool found = false;
+    for (usize b = 0; !found && b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (ir::HasDest(in) && in.dest == fptr.id && (in.op == ir::Op::Load || in.op == ir::Op::LoadReadonly)) {
+                ld = in;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found || ld.a.kind != ir::ValKind::Local) return false;
+    ir::Instr gep;
+    found = false;
+    for (usize b = 0; !found && b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (ir::HasDest(in) && in.dest == ld.a.id && in.op == ir::Op::GetElemPtr) {
+                gep = in;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) return false;
+    ir::Val base = gep.a;
+    *disc = gep.b;
+    if (base.kind == ir::ValKind::Global) {
+        if (base.id >= m->globals.size || !GlobalTableImmutable(m, base.id)) return false;
+        if (!GlobalTable(m, m->globals[base.id].init, gep.imm, targets)) return false;
+        for (usize i = 0; i < targets->size; i++)
+            if ((*targets)[i].kind != ir::ValKind::None) return true;
+        return false;
+    }
+    if (base.kind == ir::ValKind::Local) {
+        if (!AllocaOnlyTableUses(f, base.id)) return false;
+        return AllocaTargets(f, base.id, gep.imm, targets);
+    }
+    return false;
+}
+
+static ir::Val LocalOf(u32 id)
+{
+    ir::Val v;
+    v.kind = ir::ValKind::Local;
+    v.id = id;
+    return v;
+}
+
+// The CallIndirect at f->blocks[bi].instrs[ii] becomes a Switch on `disc`
+// over direct calls to the table's entries; a block that traps takes any
+// other index, at the function's end.
+static void RewriteSwitch(ir::Function *f, usize bi, usize ii, ir::Instr call, list<ir::Val> *targets, ir::Val disc)
+{
+    bool has_ret = (call.flags & ir::HAS_DEST) != 0;
+    u32 ret_ty = call.ty;
+    // 1. Every id first, in devirtual.rs's order.
+    u32 slot = 0;
+    if (has_ret) slot = f->next_val++;
+    u32 cont_id = f->next_block++;
+    list<u32> arm_ids;
+    list<u32> arm_dests;
+    for (usize i = 0; i < targets->size; i++) {
+        arm_ids.add(f->next_block++);
+        arm_dests.add(has_ret ? f->next_val++ : 0);
+    }
+    u32 default_id = f->next_block++;
+    // 2. Split the block at the call.
+    list<ir::Instr> instrs = f->blocks[bi].instrs;
+    list<ir::Instr> head;
+    list<ir::Instr> tail;
+    for (usize i = 0; i < ii; i++) head.add(instrs[i]);
+    for (usize i = ii + 1; i < instrs.size; i++) tail.add(instrs[i]);
+    ir::Terminator orig = f->blocks[bi].term;
+    if (has_ret) {
+        ir::Instr a;
+        a.op = ir::Op::Alloca;
+        a.dest = slot;
+        a.ty = ret_ty;
+        head.add(a);
+    }
+    f->blocks[bi].instrs = head;
+    // 3. The arms.
+    list<ir::Block> added;
+    ir::Terminator sw;
+    sw.kind = ir::TermKind::Switch;
+    sw.v = disc;
+    sw.a = default_id;
+    sw.arms.first = (u32)f->arms.size;
+    for (usize i = 0; i < targets->size; i++) {
+        ir::Val t = (*targets)[i];
+        if (t.kind == ir::ValKind::None) continue;
+        ir::Arm arm;
+        arm.value = (i64)i;
+        arm.block = arm_ids[i];
+        f->arms.add(arm);
+        sw.arms.count++;
+        ir::Block ab;
+        ab.id = arm_ids[i];
+        ir::Instr c;
+        c.op = ir::Op::Call;
+        if (has_ret) {
+            c.flags = ir::HAS_DEST;
+            c.dest = arm_dests[i];
+        }
+        c.a = t;
+        c.ty = ret_ty;
+        c.args.first = (u32)f->operands.size;
+        c.args.count = call.args.count;
+        for (u32 j = 0; j < call.args.count; j++) f->operands.add(f->operands[call.args.first + j]);
+        ab.instrs.add(c);
+        if (has_ret) {
+            ir::Instr st;
+            st.op = ir::Op::Store;
+            st.a = LocalOf(arm_dests[i]);
+            st.b = LocalOf(slot);
+            ab.instrs.add(st);
+        }
+        ab.term.kind = ir::TermKind::Jump;
+        ab.term.a = cont_id;
+        added.add(ab);
+    }
+    // 4. The continuation.
+    ir::Block cont;
+    cont.id = cont_id;
+    if (has_ret) {
+        ir::Instr ld;
+        ld.op = ir::Op::Load;
+        ld.dest = call.dest;
+        ld.a = LocalOf(slot);
+        ld.ty = ret_ty;
+        cont.instrs.add(ld);
+    }
+    for (usize i = 0; i < tail.size; i++) cont.instrs.add(tail[i]);
+    cont.term = orig;
+    added.add(cont);
+    f->blocks[bi].term = sw;
+    // 5. After the split block; the trap block last.
+    list<ir::Block> blocks;
+    for (usize b = 0; b <= bi; b++) blocks.add(f->blocks[b]);
+    for (usize b = 0; b < added.size; b++) blocks.add(added[b]);
+    for (usize b = bi + 1; b < f->blocks.size; b++) blocks.add(f->blocks[b]);
+    ir::Block trap;
+    trap.id = default_id;
+    trap.term.kind = ir::TermKind::Unreachable;
+    blocks.add(trap);
+    f->blocks = blocks;
+}
+
+static bool DevirtualizeFn(ir::Module *m, usize fi)
+{
+    ir::Function f = m->functions[fi];
+    list<u32> cand_b;
+    list<u32> cand_i;
+    for (usize b = 0; b < f.blocks.size; b++) {
+        list<ir::Instr> instrs = f.blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            if (instrs[i].op != ir::Op::CallIndirect) continue;
+            cand_b.add((u32)b);
+            cand_i.add((u32)i);
+        }
+    }
+    if (cand_b.size == 0) return false;
+    bool changed = false;
+    for (usize k = cand_b.size; k > 0; k--) {
+        usize bi = cand_b[k - 1];
+        usize ii = cand_i[k - 1];
+        ir::Instr call = f.blocks[bi].instrs[ii];
+        ir::Type ft = m->types[call.ty2];
+        if (IsAggregateTy(m, ft.elem) || ft.variadic) continue;
+        list<ir::Val> targets;
+        ir::Val disc;
+        if (!TraceToArray(m, &f, call.a, &targets, &disc)) continue;
+        usize known = 0;
+        for (usize i = 0; i < targets.size; i++)
+            if (targets[i].kind != ir::ValKind::None) known++;
+        // A one-slot table too: an index past it is out of bounds, which
+        // traps as with any other table.
+        if (known >= 1 && known <= 16) {
+            RewriteSwitch(&f, bi, ii, call, &targets, disc);
+            m->functions[fi] = f;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+private bool Devirtualize(ir::Module *m)
+{
+    bool changed = false;
+    for (usize fi = 0; fi < m->functions.size; fi++)
+        if (DevirtualizeFn(m, fi)) changed = true;
+    return changed;
+}

@@ -1,0 +1,436 @@
+// Vector slot splitting: sic-opt's ir/vec_split.rs. GCC vector values
+// (__m128, __m256, ...) live in stack slots, reached through pointer casts,
+// offsets to their 16-byte halves and whole-slot copies, so the back end
+// keeps none of them in a register. A slot of 16 to 256 bytes whose every
+// use, through casts and constant offsets, is a 16-byte vector load or store
+// at a 16-byte boundary, or a copy or constant fill of whole 16-byte parts,
+// becomes 16-byte vector slots used directly; a copy becomes a load and a
+// store per part.
+module opt;
+
+import std;
+import ir;
+
+static const u32 NOT_ALIAS = 0xFFFFFFFF;
+
+// Whether `ty` is a 128-bit vector: 16, 8, 4 or 2 lanes of an integer or
+// float type (sic-ir's simd128).
+static bool IsV128(ir::Module *m, u32 ty)
+{
+    ir::Type t = m->types[ty];
+    if (t.kind != ir::TypeKind::Array) return false;
+    ir::Type e = m->types[t.elem];
+    u64 lane = 0;
+    if (e.kind == ir::TypeKind::Int && (e.bits == 8 || e.bits == 16 || e.bits == 32 || e.bits == 64)) lane = e.bits;
+    else if (e.kind == ir::TypeKind::Float32) lane = 32;
+    else if (e.kind == ir::TypeKind::Float64) lane = 64;
+    return lane > 0 && lane * t.len == 128;
+}
+
+// A part's type: [2 x i64].
+static u32 PartType(ir::Module *m)
+{
+    ir::Type i64t;
+    i64t.kind = ir::TypeKind::Int;
+    i64t.bits = 64;
+    i64t.is_signed = true;
+    ir::Type a;
+    a.kind = ir::TypeKind::Array;
+    a.elem = m->type(&i64t);
+    a.len = 2;
+    return m->type(&a);
+}
+
+static bool ConstOff(ir::Val v, i64 *out)
+{
+    if (v.kind != ir::ValKind::Int && v.kind != ir::ValKind::UInt) return false;
+    *out = (i64)v.bits;
+    return true;
+}
+
+// What a function's values are to the pass, by ir::ValIndex.
+private struct SplitFacts {
+    list<u64> size;          // a candidate slot's size (0: none)
+    list<bool> has_konst;    // an integer constant behind an extension
+    list<i64> konst;
+    list<bool> has_alias;    // a pointer into a candidate: its slot and offset
+    list<u32> root;
+    list<i64> off;
+    list<bool> has_vt;       // the result type of what may be stored
+    list<u32> vt;
+    list<bool> bad;          // by the slot's index
+    list<bool> rewrite;
+    list<bool> split;
+    list<u32> first_part;    // a split slot's first part (they are consecutive)
+};
+
+static bool KonstOf(ir::Function *f, SplitFacts *s, ir::Val v, i64 *out)
+{
+    if (v.kind != ir::ValKind::Local) return ConstOff(v, out);
+    u32 x = ir::ValIndex(f, v.id);
+    if (x == ir::NO_INDEX || !s->has_konst[x]) return false;
+    *out = s->konst[x];
+    return true;
+}
+
+// The alias of local operand `v`: its ValIndex, or NOT_ALIAS.
+static u32 AliasIx(ir::Function *f, SplitFacts *s, ir::Val v)
+{
+    if (v.kind != ir::ValKind::Local) return NOT_ALIAS;
+    u32 x = ir::ValIndex(f, v.id);
+    return x != ir::NO_INDEX && s->has_alias[x] ? x : NOT_ALIAS;
+}
+
+static void Reject(ir::Function *f, SplitFacts *s, ir::Val v)
+{
+    u32 a = AliasIx(f, s, v);
+    if (a == NOT_ALIAS) return;
+    u32 r = ir::ValIndex(f, s->root[a]);
+    if (r != ir::NO_INDEX) s->bad[r] = true;
+}
+
+static bool PartOk(SplitFacts *s, u32 r, i64 off)
+{
+    return off >= 0 && off % 16 == 0 && (u64)off + 16 <= s->size[r];
+}
+
+static bool Fits(SplitFacts *s, u32 r, i64 off, u64 n)
+{
+    return off >= 0 && off % 16 == 0 && n % 16 == 0 && n > 0 && (u64)off + n <= s->size[r];
+}
+
+// The split slot and part index `v` points at; false when it points at none.
+static bool PartOf(ir::Function *f, SplitFacts *s, ir::Val v, u32 *part)
+{
+    u32 a = AliasIx(f, s, v);
+    if (a == NOT_ALIAS) return false;
+    u32 r = ir::ValIndex(f, s->root[a]);
+    if (r == ir::NO_INDEX || !s->split[r]) return false;
+    *part = s->first_part[r] + (u32)(s->off[a] / 16);
+    return true;
+}
+
+static ir::Val LocalVal(u32 id)
+{
+    ir::Val v;
+    v.kind = ir::ValKind::Local;
+    v.id = id;
+    return v;
+}
+
+static bool SplitFunction(ir::Module *m, ir::Function *f)
+{
+    u32 n = ir::ValCount(f);
+    SplitFacts s;
+    ir::Val none;
+    for (u32 i = 0; i < n; i++) {
+        s.size.add(0);
+        s.has_konst.add(false);
+        s.konst.add(0);
+        s.has_alias.add(false);
+        s.root.add(0);
+        s.off.add(0);
+        s.has_vt.add(false);
+        s.vt.add(0);
+        s.bad.add(false);
+        s.rewrite.add(false);
+        s.split.add(false);
+        s.first_part.add(0);
+    }
+    bool any_slot = false;
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            if (in.op != ir::Op::Alloca) continue;
+            u64 sz = ir::SizeOf(m, in.ty);
+            bool align_ok = (in.flags & ir::HAS_IMM) == 0 || in.imm <= 16;
+            if (sz < 16 || sz > 256 || sz % 16 != 0 || !align_ok) continue;
+            u32 x = ir::ValIndex(f, in.dest);
+            if (x == ir::NO_INDEX) continue;
+            s.size[x] = sz;
+            s.has_alias[x] = true;
+            s.root[x] = in.dest;
+            s.off[x] = 0;
+            any_slot = true;
+        }
+    }
+    if (!any_slot) return false;
+    // Integer constants behind extensions (an index typed by a cast).
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            i64 c;
+            if (in.op != ir::Op::Cast || (in.sub != ir::CAST_SEXT && in.sub != ir::CAST_ZEXT) || !ConstOff(in.a, &c)) continue;
+            u32 x = ir::ValIndex(f, in.dest);
+            if (x == ir::NO_INDEX) continue;
+            s.has_konst[x] = true;
+            s.konst[x] = c;
+        }
+    }
+    // Pointers into a candidate, through pointer casts and constant offsets,
+    // to a fixed point (a definition may follow its use in block order).
+    while (true) {
+        bool grew = false;
+        for (usize b = 0; b < f->blocks.size; b++) {
+            list<ir::Instr> instrs = f->blocks[b].instrs;
+            for (usize i = 0; i < instrs.size; i++) {
+                ir::Instr in = instrs[i];
+                ir::Op o = in.op;
+                if (in.a.kind != ir::ValKind::Local) continue;
+                i64 off;
+                if (o == ir::Op::Cast && in.sub == ir::CAST_BITCAST) {
+                    off = 0;
+                } else if (o == ir::Op::PtrOffset) {
+                    if (!KonstOf(f, &s, in.b, &off)) continue;
+                } else if (o == ir::Op::GetElemPtr) {
+                    i64 k;
+                    if (!KonstOf(f, &s, in.b, &k)) continue;
+                    off = (i64)((u64)k * in.imm);
+                } else if (o == ir::Op::GetFieldPtr) {
+                    off = (i64)in.imm2;
+                } else {
+                    continue;
+                }
+                u32 d = ir::ValIndex(f, in.dest);
+                if (d == ir::NO_INDEX || s.has_alias[d]) continue;
+                u32 base = AliasIx(f, &s, in.a);
+                if (base == NOT_ALIAS) continue;
+                s.has_alias[d] = true;
+                s.root[d] = s.root[base];
+                s.off[d] = s.off[base] + off;
+                grew = true;
+            }
+        }
+        if (!grew) break;
+    }
+    // The result types of the instructions whose values may be stored.
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            ir::Op o = in.op;
+            u32 ty;
+            if (o == ir::Op::Load || o == ir::Op::LoadReadonly || o == ir::Op::BinOp || o == ir::Op::UnaryOp
+                || o == ir::Op::Select)
+                ty = in.ty;
+            else if (o == ir::Op::Simd)
+                ty = in.ty2;
+            else
+                continue;
+            u32 x = ir::ValIndex(f, in.dest);
+            if (x == ir::NO_INDEX) continue;
+            s.has_vt[x] = true;
+            s.vt[x] = ty;
+        }
+    }
+    // A slot is rejected on any use but whole-part loads and stores, or
+    // whole-part copies and fills.
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            ir::Op o = in.op;
+            if (o == ir::Op::Load && in.a.kind == ir::ValKind::Local) {
+                u32 a = AliasIx(f, &s, in.a);
+                if (a == NOT_ALIAS) continue;
+                u32 r = ir::ValIndex(f, s.root[a]);
+                if (!IsV128(m, in.ty) || !PartOk(&s, r, s.off[a])) s.bad[r] = true;
+                else if (in.a.id != s.root[a] || s.size[r] != 16) s.rewrite[r] = true;
+                continue;
+            }
+            if (o == ir::Op::Store && in.b.kind == ir::ValKind::Local) {
+                Reject(f, &s, in.a);
+                u32 a = AliasIx(f, &s, in.b);
+                if (a == NOT_ALIAS) continue;
+                u32 r = ir::ValIndex(f, s.root[a]);
+                bool ty_ok = false;
+                if (in.a.kind == ir::ValKind::Local) {
+                    u32 v = ir::ValIndex(f, in.a.id);
+                    ty_ok = v != ir::NO_INDEX && s.has_vt[v] && IsV128(m, s.vt[v]);
+                }
+                if (!ty_ok || !PartOk(&s, r, s.off[a])) s.bad[r] = true;
+                else if (in.b.id != s.root[a] || s.size[r] != 16) s.rewrite[r] = true;
+                continue;
+            }
+            if (o == ir::Op::MemCopy) {
+                for (u32 side = 0; side < 2; side++) {
+                    u32 a = AliasIx(f, &s, side == 0 ? in.a : in.b);
+                    if (a == NOT_ALIAS) continue;
+                    u32 r = ir::ValIndex(f, s.root[a]);
+                    if (!Fits(&s, r, s.off[a], in.imm)) s.bad[r] = true;
+                    else s.rewrite[r] = true;
+                }
+                continue;
+            }
+            if (o == ir::Op::MemSet && AliasIx(f, &s, in.a) != NOT_ALIAS) {
+                u32 a = AliasIx(f, &s, in.a);
+                u32 r = ir::ValIndex(f, s.root[a]);
+                i64 c;
+                if (!Fits(&s, r, s.off[a], in.imm) || !KonstOf(f, &s, in.b, &c)) s.bad[r] = true;
+                else s.rewrite[r] = true;
+                continue;
+            }
+            bool through = AliasIx(f, &s, in.a) != NOT_ALIAS;
+            i64 k;
+            if (o == ir::Op::Cast && in.sub == ir::CAST_BITCAST && through) continue;
+            if ((o == ir::Op::PtrOffset || o == ir::Op::GetElemPtr) && through && KonstOf(f, &s, in.b, &k)) continue;
+            if (o == ir::Op::GetFieldPtr && through) continue;
+            if (o == ir::Op::Alloca || o == ir::Op::DbgVar || o == ir::Op::SrcLine) continue;
+            list<ir::Val> ops;
+            ir::Operands(f, in, &ops);
+            for (usize j = 0; j < ops.size; j++) Reject(f, &s, ops[j]);
+        }
+        Reject(f, &s, ir::TermOperand(f->blocks[b].term));
+    }
+    // The parts of each split slot, in slot order.
+    bool split_any = false;
+    list<u32> slots_in_order;
+    for (u32 i = 0; i < n; i++)
+        if (s.rewrite[i] && !s.bad[i]) slots_in_order.add(s.root[i]);
+    // Slot order is value-id order: a local's index is its id, and
+    // parameters (after the locals) are no allocas.
+    // New ids come from `next`: ir::ValIndex places the parameters after
+    // f->next_val, so it changes only once the facts are no longer read.
+    u32 next = f->next_val;
+    for (usize k = 0; k < slots_in_order.size; k++) {
+        u32 r = ir::ValIndex(f, slots_in_order[k]);
+        s.split[r] = true;
+        s.first_part[r] = next;
+        next += (u32)(s.size[r] / 16);
+        split_any = true;
+    }
+    if (!split_any) return false;
+    u32 part_ty = PartType(m);
+    for (usize b = 0; b < f->blocks.size; b++) {
+        list<ir::Instr> instrs = f->blocks[b].instrs;
+        list<ir::Instr> out;
+        for (usize i = 0; i < instrs.size; i++) {
+            ir::Instr in = instrs[i];
+            ir::Op o = in.op;
+            u32 part;
+            if (o == ir::Op::Alloca) {
+                u32 x = ir::ValIndex(f, in.dest);
+                if (x != ir::NO_INDEX && s.split[x]) {
+                    for (u32 p = 0; p < (u32)(s.size[x] / 16); p++) {
+                        ir::Instr a;
+                        a.op = ir::Op::Alloca;
+                        a.dest = s.first_part[x] + p;
+                        a.ty = part_ty;
+                        out.add(a);
+                    }
+                    continue;
+                }
+            } else if (o == ir::Op::DbgVar) {
+                u32 x = ir::ValIndex(f, (u32)in.imm);
+                if (x != ir::NO_INDEX && s.split[x]) continue;
+            } else if (o == ir::Op::Cast || o == ir::Op::PtrOffset || o == ir::Op::GetElemPtr || o == ir::Op::GetFieldPtr) {
+                u32 x = ir::ValIndex(f, in.dest);
+                if (PartOf(f, &s, LocalVal(in.dest), &part) && !(x != ir::NO_INDEX && s.split[x])) continue;
+            } else if (o == ir::Op::Load && PartOf(f, &s, in.a, &part)) {
+                ir::Instr ld = in;
+                ld.a = LocalVal(part);
+                out.add(ld);
+                continue;
+            } else if (o == ir::Op::Store && PartOf(f, &s, in.b, &part)) {
+                ir::Instr st;
+                st.op = ir::Op::Store;
+                st.a = in.a;
+                st.b = LocalVal(part);
+                out.add(st);
+                continue;
+            } else if (o == ir::Op::MemSet && PartOf(f, &s, in.a, &part)) {
+                i64 c = 0;
+                KonstOf(f, &s, in.b, &c);
+                std::buffer::Buffer fill;
+                for (u32 j = 0; j < 16; j++) fill.push((u8)c);
+                ir::Const k;
+                k.bytes = fill.view().dup;
+                k.relocs.first = (u32)m->relocs.size;
+                u32 ci = (u32)m->consts.size;
+                m->consts.add(k);
+                ir::Instr sc;
+                sc.op = ir::Op::Simd;
+                sc.sub = ir::SIMD_CONST;
+                sc.dest = next;
+                next++;
+                sc.imm = ci;
+                sc.ty = part_ty;
+                sc.ty2 = part_ty;
+                out.add(sc);
+                for (u32 p = 0; p < (u32)(in.imm / 16); p++) {
+                    ir::Instr st;
+                    st.op = ir::Op::Store;
+                    st.a = LocalVal(sc.dest);
+                    st.b = LocalVal(part + p);
+                    out.add(st);
+                }
+                continue;
+            } else if (o == ir::Op::MemCopy) {
+                u32 dp;
+                u32 sp;
+                bool dpart = PartOf(f, &s, in.a, &dp);
+                bool spart = PartOf(f, &s, in.b, &sp);
+                if (dpart || spart) {
+                    for (u32 k = 0; k < (u32)(in.imm / 16); k++) {
+                        ir::Val from;
+                        if (spart) {
+                            from = LocalVal(sp + k);
+                        } else {
+                            ir::Instr po;
+                            po.op = ir::Op::PtrOffset;
+                            po.dest = next;
+                            next++;
+                            po.a = in.b;
+                            po.b = IntConst((i64)(16 * k));
+                            out.add(po);
+                            from = LocalVal(po.dest);
+                        }
+                        ir::Instr ld;
+                        ld.op = ir::Op::Load;
+                        ld.dest = next;
+                        next++;
+                        ld.a = from;
+                        ld.ty = part_ty;
+                        out.add(ld);
+                        ir::Val to;
+                        if (dpart) {
+                            to = LocalVal(dp + k);
+                        } else {
+                            ir::Instr po;
+                            po.op = ir::Op::PtrOffset;
+                            po.dest = next;
+                            next++;
+                            po.a = in.a;
+                            po.b = IntConst((i64)(16 * k));
+                            out.add(po);
+                            to = LocalVal(po.dest);
+                        }
+                        ir::Instr st;
+                        st.op = ir::Op::Store;
+                        st.a = LocalVal(ld.dest);
+                        st.b = to;
+                        out.add(st);
+                    }
+                    continue;
+                }
+            }
+            out.add(in);
+        }
+        f->blocks[b].instrs = out;
+    }
+    f->next_val = next;
+    return true;
+}
+
+private bool VecSplit(ir::Module *m)
+{
+    bool changed = false;
+    for (usize fi = 0; fi < m->functions.size; fi++) {
+        ir::Function f = m->functions[fi];
+        if (SplitFunction(m, &f)) changed = true;
+        m->functions[fi] = f;
+    }
+    return changed;
+}

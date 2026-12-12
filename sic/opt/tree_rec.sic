@@ -1,0 +1,339 @@
+// Tree recursion elimination: sic-opt's ir/tree_rec.rs. A function exactly
+// of fib's shape, `f(n) = n < 2 ? n : f(n-1) + f(n-2)`, becomes a loop that
+// makes one recursive call per step (accumulating f(n-1), n -= 2). Every
+// part of the shape is checked, since the rewrite hardcodes it.
+module opt;
+
+import std;
+import ir;
+
+static bool IntOrBool(ir::Module *m, u32 ty)
+{
+    ir::TypeKind k = m->types[ty].kind;
+    return k == ir::TypeKind::Int || k == ir::TypeKind::Bool;
+}
+
+// The first instruction of `b` defining `id`.
+static bool DefIn(ir::Block *b, u32 id, ir::Instr *out)
+{
+    for (usize i = 0; i < b->instrs.size; i++) {
+        ir::Instr in = b->instrs[i];
+        if (ir::HasDest(in) && in.dest == id) {
+            *out = in;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool IsIntK(ir::Val v, i64 k)
+{
+    return v.kind == ir::ValKind::Int && (i64)v.bits == k;
+}
+
+// The slot of the parameter: the entry block's first alloca that a store of
+// a local writes.
+static bool ParamSlot(ir::Block *entry, u32 *out)
+{
+    for (usize i = 0; i < entry->instrs.size; i++) {
+        ir::Instr a = entry->instrs[i];
+        if (a.op != ir::Op::Alloca) continue;
+        for (usize j = 0; j < entry->instrs.size; j++) {
+            ir::Instr s = entry->instrs[j];
+            if (s.op == ir::Op::Store && IsLocal(s.b, a.dest) && s.a.kind == ir::ValKind::Local) {
+                *out = a.dest;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// k when `arg` is `load(param_slot) - k` in block `b`.
+static bool SubAmount(ir::Block *b, ir::Val arg, u32 slot, i64 *out)
+{
+    if (arg.kind != ir::ValKind::Local) return false;
+    ir::Instr sub;
+    if (!DefIn(b, arg.id, &sub)) return false;
+    if (sub.op != ir::Op::BinOp || sub.sub != ir::BIN_SUB || sub.a.kind != ir::ValKind::Local) return false;
+    for (usize i = 0; i < b->instrs.size; i++) {
+        ir::Instr ld = b->instrs[i];
+        if (!ir::HasDest(ld) || ld.dest != sub.a.id) continue;
+        if (ld.op != ir::Op::Load || !IsLocal(ld.a, slot)) continue;
+        if (sub.b.kind != ir::ValKind::Int && sub.b.kind != ir::ValKind::UInt) return false;
+        *out = (i64)sub.b.bits;
+        return true;
+    }
+    return false;
+}
+
+// The entry block branches on exactly `param < 2`, through the usual
+// `ine(zext(_), 0)` wrapping.
+static bool EntryCondIsLt2(ir::Block *entry, u32 slot)
+{
+    if (entry->term.kind != ir::TermKind::CondJump || entry->term.v.kind != ir::ValKind::Local) return false;
+    u32 id = entry->term.v.id;
+    ir::Instr d;
+    if (DefIn(entry, id, &d) && d.op == ir::Op::Cmp && d.sub == ir::CMP_INE && d.a.kind == ir::ValKind::Local
+        && IsIntK(d.b, 0))
+        id = d.a.id;
+    if (DefIn(entry, id, &d) && d.op == ir::Op::Cast && d.sub == ir::CAST_ZEXT && d.a.kind == ir::ValKind::Local)
+        id = d.a.id;
+    if (!DefIn(entry, id, &d) || d.op != ir::Op::Cmp || d.sub != ir::CMP_ISLT || d.a.kind != ir::ValKind::Local
+        || !IsIntK(d.b, 2))
+        return false;
+    ir::Instr ld;
+    return DefIn(entry, d.a.id, &ld) && ld.op == ir::Op::Load && ld.a.kind == ir::ValKind::Local && ld.a.id == slot;
+}
+
+// The slot the return block loads its value from.
+static bool RetBlockSlot(ir::Block *ret, u32 *out)
+{
+    if (ret->term.kind != ir::TermKind::Ret || ret->term.v.kind != ir::ValKind::Local) return false;
+    ir::Instr d;
+    if (!DefIn(ret, ret->term.v.id, &d) || d.op != ir::Op::Load || d.a.kind != ir::ValKind::Local) return false;
+    *out = d.a.id;
+    return true;
+}
+
+static bool JumpsToRet(ir::Block *base, ir::Block *ret)
+{
+    return base->term.kind == ir::TermKind::Jump && base->term.a == ret->id;
+}
+
+// The base block returns exactly the parameter: its only store, into the
+// return slot, is (ret_ty)load(param), it makes no calls, and it jumps to
+// the return block.
+static bool BaseReturnsParam(ir::Block *base, ir::Block *ret, u32 slot, u32 ret_slot)
+{
+    for (usize i = 0; i < base->instrs.size; i++) {
+        ir::Op o = base->instrs[i].op;
+        if (o == ir::Op::Call || o == ir::Op::CallIndirect) return false;
+    }
+    bool have = false;
+    u32 stored = 0;
+    for (usize i = 0; i < base->instrs.size; i++) {
+        ir::Instr in = base->instrs[i];
+        if (in.op != ir::Op::Store) continue;
+        if (in.b.kind != ir::ValKind::Local || in.b.id != ret_slot) return false;
+        if (in.a.kind != ir::ValKind::Local) return false;
+        stored = in.a.id;
+        have = true;
+    }
+    if (!have) return false;
+    ir::Instr d;
+    if (!DefIn(base, stored, &d)) return false;
+    if (d.op == ir::Op::Load && d.a.kind == ir::ValKind::Local) return d.a.id == slot && JumpsToRet(base, ret);
+    if (d.op != ir::Op::Cast || d.sub != ir::CAST_SEXT || d.a.kind != ir::ValKind::Local) return false;
+    ir::Instr ld;
+    return DefIn(base, d.a.id, &ld) && ld.op == ir::Op::Load && ld.a.kind == ir::ValKind::Local
+        && ld.a.id == slot && JumpsToRet(base, ret);
+}
+
+static ir::Instr Instr3(ir::Op op, u32 dest, ir::Val a, ir::Val b, u32 ty)
+{
+    ir::Instr in;
+    in.op = op;
+    in.dest = dest;
+    in.a = a;
+    in.b = b;
+    in.ty = ty;
+    return in;
+}
+
+static ir::Val LocalV(u32 id)
+{
+    ir::Val v;
+    v.kind = ir::ValKind::Local;
+    v.id = id;
+    return v;
+}
+
+static bool TransformFunction(ir::Module *m, u32 fi)
+{
+    ir::Function f = m->functions[fi];
+    if (f.params.size == 0) return false;
+    u32 ret_ty = m->types[f.sig].elem;
+    u32 param_ty = f.params[0].ty;
+    if (!IntOrBool(m, ret_ty) || !IntOrBool(m, param_ty)) return false;
+    if (f.blocks.size < 3) return false;
+    usize ret_idx = f.blocks.size;
+    for (usize b = 0; b < f.blocks.size; b++) {
+        if (f.blocks[b].term.kind == ir::TermKind::Ret) {
+            ret_idx = b;
+            break;
+        }
+    }
+    if (ret_idx == f.blocks.size) return false;
+    ir::Block entry = f.blocks[0];
+    bool have_recur = false;
+    bool have_base = false;
+    usize base_idx = 0;
+    for (usize bi = 0; bi < f.blocks.size; bi++) {
+        if (bi == 0 || bi == ret_idx) continue;
+        ir::Block b = f.blocks[bi];
+        list<ir::Instr> calls;
+        for (usize i = 0; i < b.instrs.size; i++) {
+            ir::Instr in = b.instrs[i];
+            if (in.op == ir::Op::Call && in.a.kind == ir::ValKind::Func && in.a.id == fi) calls.add(in);
+        }
+        if (calls.size != 2) continue;
+        if ((calls[0].flags & ir::HAS_DEST) == 0 || (calls[1].flags & ir::HAS_DEST) == 0) continue;
+        u32 d0 = calls[0].dest;
+        u32 d1 = calls[1].dest;
+        bool has_add = false;
+        for (usize i = 0; !has_add && i < b.instrs.size; i++) {
+            ir::Instr in = b.instrs[i];
+            if (in.op != ir::Op::BinOp || in.sub != ir::BIN_ADD) continue;
+            has_add = (IsLocal(in.a, d0) && IsLocal(in.b, d1)) || (IsLocal(in.a, d1) && IsLocal(in.b, d0));
+        }
+        if (!has_add) continue;
+        u32 slot;
+        if (!ParamSlot(&entry, &slot)) continue;
+        i64 k0;
+        i64 k1;
+        if (!SubAmount(&b, f.operands[calls[0].args.first], slot, &k0)) continue;
+        if (!SubAmount(&b, f.operands[calls[1].args.first], slot, &k1)) continue;
+        // Exactly f(n-1) + f(n-2): another pair telescopes otherwise.
+        if (!((k0 == 1 && k1 == 2) || (k0 == 2 && k1 == 1))) continue;
+        have_recur = true;
+        if (entry.term.kind == ir::TermKind::CondJump) {
+            for (usize j = 0; j < f.blocks.size; j++) {
+                if (f.blocks[j].id == entry.term.a) {
+                    base_idx = j;
+                    have_base = true;
+                    break;
+                }
+            }
+        }
+        break;
+    }
+    if (!have_recur || !have_base) return false;
+    u32 slot;
+    if (!ParamSlot(&entry, &slot) || !EntryCondIsLt2(&entry, slot)) return false;
+    ir::Block ret = f.blocks[ret_idx];
+    u32 ret_slot;
+    if (!RetBlockSlot(&ret, &ret_slot)) return false;
+    ir::Block base = f.blocks[base_idx];
+    if (!BaseReturnsParam(&base, &ret, slot, ret_slot)) return false;
+
+    // The rewrite, ids in tree_rec.rs's order.
+    ir::Type i32t;
+    i32t.kind = ir::TypeKind::Int;
+    i32t.bits = 32;
+    i32t.is_signed = true;
+    u32 i32ty = m->type(&i32t);
+    ir::Val none;
+    u32 acc = f.next_val++;
+    list<ir::Instr> ei = f.blocks[0].instrs;
+    list<ir::Instr> entry_instrs;
+    for (usize i = 0; i < ei.size; i++) entry_instrs.add(ei[i]);
+    ir::Instr alloca;
+    alloca.op = ir::Op::Alloca;
+    alloca.dest = acc;
+    alloca.ty = ret_ty;
+    entry_instrs.add(alloca);
+    entry_instrs.add(Instr3(ir::Op::Store, 0, IntConst(0), LocalV(acc), 0));
+    u32 loop_id = f.next_block++;
+    u32 recur_id = f.next_block++;
+    u32 base_id = f.next_block++;
+
+    ir::Block loop;
+    loop.id = loop_id;
+    u32 n_load = f.next_val++;
+    loop.instrs.add(Instr3(ir::Op::Load, n_load, LocalV(slot), none, param_ty));
+    u32 cond = f.next_val++;
+    ir::Instr cmp = Instr3(ir::Op::Cmp, cond, LocalV(n_load), IntConst(2), param_ty);
+    cmp.sub = ir::CMP_ISLT;
+    loop.instrs.add(cmp);
+    u32 zext = f.next_val++;
+    ir::Instr z = Instr3(ir::Op::Cast, zext, LocalV(cond), none, i32ty);
+    z.sub = ir::CAST_ZEXT;
+    loop.instrs.add(z);
+    u32 ine = f.next_val++;
+    ir::Instr ne = Instr3(ir::Op::Cmp, ine, LocalV(zext), IntConst(0), i32ty);
+    ne.sub = ir::CMP_INE;
+    loop.instrs.add(ne);
+    loop.term.kind = ir::TermKind::CondJump;
+    loop.term.v = LocalV(ine);
+    loop.term.a = base_id;
+    loop.term.b = recur_id;
+
+    ir::Block recur;
+    recur.id = recur_id;
+    u32 n1 = f.next_val++;
+    recur.instrs.add(Instr3(ir::Op::Load, n1, LocalV(slot), none, param_ty));
+    u32 nm1 = f.next_val++;
+    ir::Instr s1 = Instr3(ir::Op::BinOp, nm1, LocalV(n1), IntConst(1), param_ty);
+    s1.sub = ir::BIN_SUB;
+    recur.instrs.add(s1);
+    u32 res = f.next_val++;
+    ir::Instr call;
+    call.op = ir::Op::Call;
+    call.flags = ir::HAS_DEST;
+    call.dest = res;
+    call.a.kind = ir::ValKind::Func;
+    call.a.id = fi;
+    call.ty = ret_ty;
+    call.args.first = (u32)f.operands.size;
+    call.args.count = 1;
+    f.operands.add(LocalV(nm1));
+    recur.instrs.add(call);
+    u32 old_acc = f.next_val++;
+    recur.instrs.add(Instr3(ir::Op::Load, old_acc, LocalV(acc), none, ret_ty));
+    u32 new_acc = f.next_val++;
+    ir::Instr add = Instr3(ir::Op::BinOp, new_acc, LocalV(old_acc), LocalV(res), ret_ty);
+    add.sub = ir::BIN_ADD;
+    recur.instrs.add(add);
+    recur.instrs.add(Instr3(ir::Op::Store, 0, LocalV(new_acc), LocalV(acc), 0));
+    u32 n2 = f.next_val++;
+    recur.instrs.add(Instr3(ir::Op::Load, n2, LocalV(slot), none, param_ty));
+    u32 new_n = f.next_val++;
+    ir::Instr s2 = Instr3(ir::Op::BinOp, new_n, LocalV(n2), IntConst(2), param_ty);
+    s2.sub = ir::BIN_SUB;
+    recur.instrs.add(s2);
+    recur.instrs.add(Instr3(ir::Op::Store, 0, LocalV(new_n), LocalV(slot), 0));
+    recur.term.kind = ir::TermKind::Jump;
+    recur.term.a = loop_id;
+
+    ir::Block bb;
+    bb.id = base_id;
+    u32 acc_val = f.next_val++;
+    bb.instrs.add(Instr3(ir::Op::Load, acc_val, LocalV(acc), none, ret_ty));
+    u32 n_val = f.next_val++;
+    bb.instrs.add(Instr3(ir::Op::Load, n_val, LocalV(slot), none, param_ty));
+    u32 n_ext = f.next_val++;
+    ir::Instr sx = Instr3(ir::Op::Cast, n_ext, LocalV(n_val), none, ret_ty);
+    sx.sub = ir::CAST_SEXT;
+    bb.instrs.add(sx);
+    u32 result = f.next_val++;
+    ir::Instr sum = Instr3(ir::Op::BinOp, result, LocalV(acc_val), LocalV(n_ext), ret_ty);
+    sum.sub = ir::BIN_ADD;
+    bb.instrs.add(sum);
+    bb.term.kind = ir::TermKind::Ret;
+    bb.term.v = LocalV(result);
+
+    // [entry, loop, recur, base]
+    ir::Block e0 = f.blocks[0];
+    e0.instrs = entry_instrs;
+    ir::Terminator jump;
+    jump.kind = ir::TermKind::Jump;
+    jump.a = loop_id;
+    e0.term = jump;
+    list<ir::Block> blocks;
+    blocks.add(e0);
+    blocks.add(loop);
+    blocks.add(recur);
+    blocks.add(bb);
+    f.blocks = blocks;
+    m->functions[fi] = f;
+    return true;
+}
+
+private bool TreeRec(ir::Module *m)
+{
+    bool changed = false;
+    for (u32 fi = 0; fi < (u32)m->functions.size; fi++)
+        if (TransformFunction(m, fi)) changed = true;
+    return changed;
+}
